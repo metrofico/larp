@@ -12357,9 +12357,10 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
     let mut done = 0;
+    crate::runcopies::add(crate::runcopies::Of::KernelBytes, len as u64);
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    // (timed with `crate::vmcalls` in diagnostics builds)
+    // (timed with `crate::vmcalls`)
     crate::vmcalls::timed(
         || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
         |_| crate::vmcalls::Vm::Read,
@@ -12426,7 +12427,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // guards: `crate::watch::writing`).
         unsafe { NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0 }
     };
-    // (timed with `crate::vmcalls` in diagnostics builds)
+    // (timed with `crate::vmcalls`)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
         return;
@@ -12751,6 +12752,9 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     run: crate::runtimes::RunTimes,
+    /// When the run's lines of title memory's copies were last said
+    /// (`crate::runcopies`).
+    copies_said: Option<std::time::Instant>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -12769,6 +12773,7 @@ impl Meter {
             presented: None,
             intervals: Vec::new(),
             run: crate::runtimes::RunTimes::new(),
+            copies_said: None,
             caption: None,
             plots: Plots::new(),
         }
@@ -12838,15 +12843,22 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        // What is taken here for the frame line is summed for the run's
+        // lines too (`crate::runcopies`).
+        use crate::runcopies::Of;
+        let run = |of: Of, taken: u64| {
+            crate::runcopies::add(of, taken);
+            taken as f64
+        };
+        let [cpu, gpu] = [(0, Of::PreparingUs), (1, Of::CardWaitUs)].map(|(i, of)| {
+            run(of, SUBMISSION_US[i].swap(0, Ordering::Relaxed)) / 1000.0 / frames
         });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
+        let [copy_ms, copy_mb] = [(0, Of::CopyUs), (1, Of::CopyBytes)].map(|(i, of)| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            run(of, PREPARING[i].swap(0, Ordering::Relaxed)) / scale / frames
         });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+        let [back_ms, back_mb] = [(0, Of::BackUs), (1, Of::BackBytes)].map(|(i, of)| {
+            run(of, COPY_BACK[i].swap(0, Ordering::Relaxed)) / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
@@ -12989,6 +13001,8 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        crate::runcopies::add(Of::CardUpBytes, card[0]);
+        crate::runcopies::add(Of::CardFetchedBytes, card[4]);
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
@@ -12998,6 +13012,11 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             self.run.line();
+            // The run's copies of title memory, once a minute.
+            if self.copies_said.is_none_or(|said| said.elapsed() >= std::time::Duration::from_secs(60)) {
+                self.copies_said = Some(self.logged);
+                crate::runcopies::line(self.run.frames());
+            }
             crate::texevents::drain_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
