@@ -431,6 +431,8 @@ pub(crate) const HOWS: [&str; 6] = [
     "compiled, the host refused the blob",
     "compiled, the entry damaged",
 ];
+/// From this one on, the pipeline was compiled.
+pub(crate) const HOW_COMPILED_FROM: usize = HOW_ABSENT;
 const HOW_DISK: usize = 1;
 const HOW_QUEUED: usize = 2;
 const HOW_ABSENT: usize = 3;

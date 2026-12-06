@@ -228,12 +228,42 @@ fn pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_n
     settled(&late, |p| p.made.get().is_some(), "made");
     assert!(matches!(late[0].made.get(), Some(Some(_))));
 
+    // A quad mask variant, which the title names only at a draw: no start
+    // has it made, its first ask is waited for as any pipeline's, and the
+    // pipeline it is a variant of is named for the next start's list.
+    let bases = vec![pending(BURST + 1), pending(BURST + 2)];
+    bases.iter().for_each(queue);
+    settled(&bases, released, "released");
+    let whole: Vec<String> = bases.iter().map(drawn_with).collect();
+    let variant = Arc::new(Pending::quad_of(&bases[0]));
+    assert_eq!(variant.kind_now(), KIND_QUAD_NEW);
+    let before = counts();
+    let masked = drawn_with(&variant);
+    assert!(counts()[2] > before[2], "the variant's first ask waited");
+    assert_ne!(masked, whole[0], "the variant is a pipeline of its own");
+
+    // With the switch off the first ask does not wait (the draw runs whole
+    // meanwhile); a worker makes the variant, and it is the one a waiting
+    // ask is given.
+    let waited = given(HostPipeline::new(&bases[1].shaders, bases[1].graphics.as_deref(), true).as_ref().unwrap());
+    QUAD_WAIT_IN_TEST.store(1, Ordering::Relaxed);
+    let variant = Arc::new(Pending::quad_of(&bases[1]));
+    let before = counts();
+    assert!(ready(&variant).is_none(), "a variant not made was given at its first ask");
+    assert_eq!(counts()[2..], before[2..], "the first ask waited, or made the variant itself");
+    settled(std::slice::from_ref(&variant), |p| p.made.get().is_some(), "made");
+    assert_eq!(given(ready(&variant).expect("the variant a worker made")), waited);
+    QUAD_WAIT_IN_TEST.store(0, Ordering::Relaxed);
+
     // What the next start reads: the pipelines the draws asked for, in the
     // order they asked, once each; not the one no draw asked for.
     blobs::save_created();
+    let variants = created::quads();
+    assert!(bases.iter().all(|p| variants.contains(p.key())), "a variant asked for is not listed for the next start");
     let listed = created::drawn();
     let keys: Vec<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
-    assert_eq!(keys, first.iter().map(|p| p.key()).collect::<Vec<_>>());
+    let asked = first.iter().chain(&bases).map(|p| p.key().to_owned()).collect::<Vec<_>>();
+    assert_eq!(keys[..asked.len()], asked);
     let (wanted, _) = created::drawn_within(&listed, keep_budget());
     assert!(third.iter().all(|p| wanted.contains(p.key())));
     assert!(created::drawn_within(&listed, 0).0.is_empty());

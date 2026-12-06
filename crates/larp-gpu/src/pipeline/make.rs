@@ -90,6 +90,9 @@ pub(crate) struct Pending {
     blob_bytes: AtomicU64,
     /// It is in the list of those drawn with ([`Pending::note_drawn`]).
     drawn_noted: AtomicBool,
+    /// The list of earlier runs named it, or its variant ([`listed`]): a
+    /// start queues it before the title is let past its menu.
+    listed: AtomicBool,
     /// Where it stands among the listed creations and among this run's
     /// ([`placed`]; `u32::MAX`: not there).
     order: [AtomicU32; 2],
@@ -126,6 +129,7 @@ impl Pending {
             wanted: AtomicBool::new(false),
             blob_bytes: AtomicU64::new(0),
             drawn_noted: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             order: [const { AtomicU32::new(u32::MAX) }; 2],
             ahead_by: AtomicU8::new(0),
             ahead_made: Mutex::new(None),
@@ -152,6 +156,7 @@ impl Pending {
             wanted: AtomicBool::new(false),
             blob_bytes: AtomicU64::new(0),
             drawn_noted: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             order: [const { AtomicU32::new(u32::MAX) }; 2],
             ahead_by: AtomicU8::new(0),
             ahead_made: Mutex::new(None),
@@ -296,6 +301,19 @@ impl Pending {
             && self.asked.load(Ordering::Relaxed) == u64::MAX
             && !self.pooled.load(Ordering::Relaxed)
             && self.made.get().is_none()
+    }
+
+    /// Why it is not made at an ask, as [`KINDS_NAMED`] numbers it; read
+    /// before the making.
+    fn kind_now(&self) -> usize {
+        let listed = self.listed.load(Ordering::Relaxed);
+        match (self.base.is_some(), listed, self.warmed.load(Ordering::Relaxed)) {
+            (true, false, _) => KIND_QUAD_NEW,
+            (true, true, _) => KIND_QUAD_LISTED,
+            (false, _, true) => KIND_RELEASED,
+            (false, true, false) => KIND_LISTED_NOT_REACHED,
+            (false, false, false) => KIND_CREATED_NOW,
+        }
     }
 
     /// Whether it is a compute pipeline.
@@ -461,6 +479,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             predict(p);
         }
     }
+    if p.made.get().is_none() && p.base.is_some() && !quad_waits() && !p.lasting() {
+        // Its draws run whole with the pipeline it is a variant of until
+        // a worker has made it (`crate::draw::State::quad_pipeline`).
+        start(p, REQUESTED);
+        if first {
+            QUAD_NOT_WAITED.fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    }
     if p.made.get().is_none() {
         let began = Instant::now();
         start(p, REQUESTED);
@@ -493,6 +520,45 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     p.made.get()?.as_ref()
 }
+
+/// Whether a draw whose quad mask variant is not made waits for it, as
+/// for any pipeline: `LARP_PIPELINE_QUAD_WAIT`, on unless `0` or `off`.
+/// Off, the variant is left to a worker and the draws run whole with the
+/// pipeline it is a variant of meanwhile, the pixels the mask leaves out
+/// drawn too: what a draw does while its variant cannot be made, for the
+/// frames the making takes. A variant is known only at its draw
+/// (`super::created::note_quad`), so its first ask in any run compiles it
+/// with the frame standing: one session's 24 pipelines compiled in play
+/// took 18.1 s of its title threads, the longest 2.2 s.
+fn quad_waits() -> bool {
+    #[cfg(test)]
+    match QUAD_WAIT_IN_TEST.load(Ordering::Relaxed) {
+        0 => {}
+        set => return set == 2,
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_quad_wait(std::env::var("LARP_PIPELINE_QUAD_WAIT").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "pipelines: a draw does not wait for its quad mask variant, it runs whole until a worker has made it \
+                 (LARP_PIPELINE_QUAD_WAIT=0)"
+            );
+        }
+        on
+    })
+}
+
+fn parse_quad_wait(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// A test's word in place of the switch (1 off, 2 on).
+#[cfg(test)]
+static QUAD_WAIT_IN_TEST: AtomicU8 = AtomicU8::new(0);
+
+/// Quad mask variants whose first ask was not waited for ([`quad_waits`]).
+static QUAD_NOT_WAITED: AtomicU64 = AtomicU64::new(0);
 
 /// The first asks for graphics pipelines by this run's draws: those that
 /// found none made (made then, by the asking thread or a worker), and
@@ -586,7 +652,9 @@ fn want(p: &Arc<Pending>) {
 }
 
 /// Whether released graphics pipelines are made ahead of their first draw
-/// ([`predict`]): `LARP_PIPELINE_AHEAD`, on unless `0` or `off`, and off
+/// ([`predict`]): `LARP_PIPELINE_AHEAD`, on with `1` or `on` only (two
+/// sessions with the title: 12 of 2,510 and 1 of 2,419 first asks found
+/// theirs made ahead, for some 200 MB kept aside), and off
 /// where nothing is kept ([`keep_budget`] 0: what is made ahead is kept
 /// within that budget) and where no blobs are (`LARP_PIPELINE_BLOBS=0`:
 /// each made ahead would be a compile, tenths of a second to seconds of a
@@ -613,7 +681,7 @@ fn ahead_on() -> bool {
 }
 
 fn parse_ahead(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    raw.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
 }
 
 /// A test's word in place of the switch (1 off, 2 on).
@@ -910,20 +978,43 @@ fn say_made_here() {
         })
         .collect();
     let all: f64 = HERE_IN_PLAY.iter().map(|n| ms(&n[1])).sum();
-    let timed: f64 = HERE_PARTS.iter().map(ms).sum();
-    let parts: Vec<String> =
-        super::blobs::PARTS_NAMED.iter().zip(&HERE_PARTS).map(|(part, us)| format!("{part} {:.1} ms", ms(us))).collect();
+    let timed: f64 = HERE_PARTS.iter().flatten().map(ms).sum();
+    let parts = |of: &[AtomicU64]| -> String {
+        let parts: Vec<String> =
+            super::blobs::PARTS_NAMED.iter().zip(of).map(|(part, us)| format!("{part} {:.1} ms", ms(us))).collect();
+        parts.join(", ")
+    };
+    let kinds: Vec<String> = KINDS_NAMED
+        .iter()
+        .zip(&HERE_KINDS)
+        .map(|(kind, [loaded, compiled])| {
+            format!(
+                "{kind}: compiled {} in {:.1} ms, loaded with a blob {} in {:.1} ms",
+                compiled[0].load(Ordering::Relaxed),
+                ms(&compiled[1]),
+                loaded[0].load(Ordering::Relaxed),
+                ms(&loaded[1]),
+            )
+        })
+        .collect();
     let [with_blob, without, queued] = super::blobs::totals();
     tracing::info!(
         "pipelines made by the title's threads in play, where a draw or dispatch stood for the making, this run:\n  \
-         {};\n  {};\n  {}\n  of their {:.1} ms: {}, the rest {:.1} ms\n  since the start, on every thread: created \
+         {};\n  {};\n  {}\n  of their {:.1} ms: those loaded with a blob {}; those compiled {}; the rest {:.1} ms\n  \
+         by why each was not there for its ask:\n    {}\n    of the first kind, {} are variants of a pipeline kept \
+         from the start for the draws of earlier runs; first asks for a quad mask variant not waited for \
+         (LARP_PIPELINE_QUAD_WAIT=0) {}\n  since the start, on every thread: created \
          with a blob {}, without one {}, blobs the host refused by result code {}; blobs in the writer's queue now {}",
         by_how[..2].join("; "),
         by_how[2..4].join("; "),
         by_how[4..].join("; "),
         all,
-        parts.join(", "),
+        parts(&HERE_PARTS[0]),
+        parts(&HERE_PARTS[1]),
         (all - timed).max(0.0),
+        kinds.join(";\n    "),
+        QUAD_NEW_OF_KEPT.load(Ordering::Relaxed),
+        QUAD_NOT_WAITED.load(Ordering::Relaxed),
         with_blob,
         without,
         super::blobs::refused_by_code(),
@@ -1105,6 +1196,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
+                quad_mask_variant = p.base.is_some(),
+                listed = p.listed.load(Ordering::Relaxed),
                 shaders = ?p.shaders,
                 nth,
                 "pipeline: a draw or dispatch waited for its pipeline in play"
@@ -1311,6 +1404,7 @@ fn claim(p: &Pending) -> bool {
 fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let _ = super::blobs::take_parts();
+    let kind = p.kind_now();
     let began = Instant::now();
     p.make(false);
     let took = began.elapsed().as_micros() as u64;
@@ -1320,8 +1414,17 @@ fn make_here(p: &Arc<Pending>) {
         how[0].fetch_add(1, Ordering::Relaxed);
         how[1].fetch_add(took, Ordering::Relaxed);
         how[2].fetch_max(took, Ordering::Relaxed);
-        for (sum, us) in HERE_PARTS.iter().zip(parts.us) {
+        let compiled = usize::from(parts.how >= super::blobs::HOW_COMPILED_FROM);
+        for (sum, us) in HERE_PARTS[compiled].iter().zip(parts.us) {
             sum.fetch_add(us, Ordering::Relaxed);
+        }
+        if parts.how != 0 {
+            let of_kind = &HERE_KINDS[kind][compiled];
+            of_kind[0].fetch_add(1, Ordering::Relaxed);
+            of_kind[1].fetch_add(took, Ordering::Relaxed);
+            if kind == KIND_QUAD_NEW && p.base.as_ref().is_some_and(|base| base.wanted.load(Ordering::Relaxed)) {
+                QUAD_NEW_OF_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -1337,8 +1440,34 @@ static MADE_HERE: AtomicU64 = AtomicU64::new(0);
 /// (`super::blobs::PARTS_NAMED`).
 static HERE_IN_PLAY: [[AtomicU64; 3]; super::blobs::HOWS.len()] =
     [const { [const { AtomicU64::new(0) }; 3] }; super::blobs::HOWS.len()];
-static HERE_PARTS: [AtomicU64; super::blobs::PARTS_NAMED.len()] =
-    [const { AtomicU64::new(0) }; super::blobs::PARTS_NAMED.len()];
+/// (The parts of those loaded with a blob, and of those compiled.)
+static HERE_PARTS: [[AtomicU64; super::blobs::PARTS_NAMED.len()]; 2] =
+    [const { [const { AtomicU64::new(0) }; super::blobs::PARTS_NAMED.len()] }; 2];
+/// And by why the start had not left each as its first ask needs it
+/// ([`Pending::kind_now`], [`KINDS_NAMED`]): of those loaded with a blob
+/// and of those compiled, how many and their microseconds.
+static HERE_KINDS: [[[AtomicU64; 2]; 2]; KINDS_NAMED.len()] =
+    [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; KINDS_NAMED.len()];
+/// Of the quad mask variants first asked for in this run that a title
+/// thread made in play, those of a pipeline kept from the start for the
+/// draws of earlier runs ([`want`]): what making the variants of the kept
+/// ones at the start would have had made.
+static QUAD_NEW_OF_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Why a pipeline a title thread makes in play was not there for its ask
+/// ([`Pending::kind_now`]).
+const KINDS_NAMED: [&str; 5] = [
+    "quad mask variants no run had asked for before (known only at their draw; listed now for the next start)",
+    "quad mask variants the list had",
+    "pipelines the title created in this run that the list of earlier runs' creations lacked",
+    "listed pipelines no worker had reached",
+    "pipelines made at the start and released, their blob for the first draw",
+];
+const KIND_QUAD_NEW: usize = 0;
+const KIND_QUAD_LISTED: usize = 1;
+const KIND_CREATED_NOW: usize = 2;
+const KIND_LISTED_NOT_REACHED: usize = 3;
+const KIND_RELEASED: usize = 4;
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
@@ -1524,6 +1653,7 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            p.listed.store(true, Ordering::Relaxed);
             placed(&p, 0);
             if wanted.contains(p.key()) {
                 want(&p);
@@ -1533,6 +1663,7 @@ fn listed() {
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
                 let variant = shared(Pending::quad_of(&p));
+                variant.listed.store(true, Ordering::Relaxed);
                 if wanted.contains(variant.key()) {
                     want(&variant);
                     kept += 1;
@@ -2332,11 +2463,20 @@ mod tests {
     }
 
     #[test]
-    fn the_making_ahead_is_on_unless_set_to_0_or_off() {
-        assert!(parse_ahead(None));
-        assert!(parse_ahead(Some("1")));
-        assert!(!parse_ahead(Some(" 0 ")));
-        assert!(!parse_ahead(Some("OFF")));
+    fn the_making_ahead_is_off_unless_set_to_1_or_on() {
+        assert!(!parse_ahead(None));
+        assert!(parse_ahead(Some(" 1 ")));
+        assert!(parse_ahead(Some("ON")));
+        assert!(!parse_ahead(Some("0")));
+        assert!(!parse_ahead(Some("off")));
+    }
+
+    #[test]
+    fn a_quad_mask_variant_is_waited_for_unless_set_to_0_or_off() {
+        assert!(parse_quad_wait(None));
+        assert!(parse_quad_wait(Some("1")));
+        assert!(!parse_quad_wait(Some(" 0 ")));
+        assert!(!parse_quad_wait(Some("OFF")));
     }
 
     #[test]
