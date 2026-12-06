@@ -39,7 +39,9 @@ fn drained_burst(textures: &[(Arc<Shape>, Vec<u8>)], readers: usize) {
     for (shape, tiled) in textures {
         let hosted = Arc::new(Hosted::make(shape, NEW).expect("a host description of the texture"));
         hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape.clone(), tiled.as_ptr() as u64);
+        // (Detiled by the CPU: what goes up tiled for the card is
+        // `card_tests`'.)
+        let late = Arc::new(Late { card: false, ..Arc::into_inner(Late::new(hosted, shape.clone(), tiled.as_ptr() as u64)).unwrap() });
         with_queue(|q| q.uploads.push(Pending { late, frame: 0 }));
     }
     let drained = take_reading(readers).expect("the burst's uploads");

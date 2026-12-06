@@ -7102,6 +7102,11 @@ impl Host {
                 .collect();
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            // The uploads whose bytes went up as the title holds them: the
+            // card detiles them into rows the copies below are made from
+            // (`crate::carddetile`).
+            let tiled: Vec<_> = drained.uploads.iter().map(|u| u.tiled()).collect();
+            let rows = crate::carddetile::Staging::new(&tiled);
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
@@ -7110,8 +7115,11 @@ impl Host {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
-                    for upload in &drained.uploads {
-                        let Some((buffer, copies)) = upload.copies() else { continue };
+                    if let Some(rows) = &rows {
+                        rows.detile(&list, &tiled);
+                    }
+                    for (n, upload) in drained.uploads.iter().enumerate() {
+                        let Some((buffer, copies)) = upload.copies(rows.as_ref().and_then(|r| r.rows(n))) else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
                             let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -7126,6 +7134,9 @@ impl Host {
                             };
                             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                         }
+                    }
+                    if let Some(rows) = &rows {
+                        rows.copied(&list);
                     }
                     if !to_read.is_empty() {
                         list.ResourceBarrier(&to_read);
@@ -7147,6 +7158,12 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
+            // Until this submission has finished, as the upload memory
+            // below; then kept for a later drain.
+            drop(tiled);
+            if let Some(rows) = rows {
+                retire(rows);
+            }
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -13028,6 +13045,7 @@ impl Meter {
                 crate::runcopies::line(self.run.frames());
             }
             crate::texevents::drain_line();
+            crate::carddetile::line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -14523,3 +14541,5 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+#[cfg(test)]
+pub(crate) mod card_test_support;
