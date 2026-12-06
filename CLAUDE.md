@@ -11,6 +11,13 @@ Si la pieza no existe y podemos construirla, se construye. Si existe una
 referencia que ayude (código abierto, especificación, paper), se estudia y se
 parte de ella para superarla, respetando su licencia.
 
+Preguntas que hay que hacerse antes de escribir cada pieza, y responder con
+hechos, no de memoria:
+
+- ¿Y si usamos esto que ya existe? ¿Es técnicamente mejor que lo que haríamos?
+- ¿Qué hace la referencia mejor que nosotros, y qué podemos hacer mejor que ella?
+- ¿Cómo se mide que la elección fue la correcta?
+
 Ya comprobado:
 
 - Ensamblar y desensamblar shaders de consola (GFX10 / RDNA2):
@@ -57,6 +64,15 @@ Prohibido:
 
 - En Linux compilan y pasan las pruebas de los crates puros:
   `cargo test -p larp-shader -p larp-formats -p larp-core`.
+- El decodificador de shaders contra LLVM (necesita `llvm-mc` y
+  `llvm-objdump` de LLVM 18 en el PATH):
+  `cargo test -p larp-shader --test llvm_oracle -- --ignored`.
+  Las diferencias aceptadas están en
+  `crates/larp-shader/tests/llvm_oracle/known.txt`.
+- Tocar cualquier archivo de `crates/larp-shader/src` cambia la clave de la
+  caché de traducciones (`larp_shader::sources`): todos los usuarios
+  recompilan sus shaders en el siguiente arranque. Las pruebas van en
+  `crates/larp-shader/tests/`, que no entra en esa clave.
 - `larp-gpu`, `larp-hle` y `apps/larp` solo compilan en Windows. Las pruebas
   que ejecutan shaders en la GPU o en WARP son solo de Windows.
 - Ejecutar el título requiere archivos del juego, que no están en el repo ni
