@@ -72,8 +72,10 @@ fn proven(layout: &Layout) -> bool {
 /// (0, and without the variable: every upload is detiled by the CPU, as
 /// before). Off unless asked for: the first session with the title on the
 /// card's detiling (RTX 5070 Ti, 2026-12-06) showed lighting in blocks that
-/// the CPU's build before did not, and which of this and the fused legacy
-/// multiply-add (`LARP_FMA_LEGACY`) did it is not yet told apart.
+/// the CPU's build before did not. The replacement of the cascades' shadow
+/// program was skipped in that build too (`crate::shader_replace`,
+/// `LARP_NVIDIA_SHADOW_REPLACE`), which is the likelier cause; this stays
+/// off until a session with it on has shown the picture right.
 pub(crate) fn most() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
     *MOST.get_or_init(|| parse_most(std::env::var("LARP_TEXTURE_DETILE_GPU_MB").ok().as_deref()))

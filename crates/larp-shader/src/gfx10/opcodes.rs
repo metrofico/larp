@@ -24,11 +24,6 @@
 //
 // Each table is sorted by opcode. VOP3 holds only VOP3-only opcodes; VOP3
 // encodings of VOPC/VOP2/VOP1 ops (0x000-0x13f, 0x180-0x1ff) use those tables.
-//
-// Two names are not that column's: VOP2 0x006 and VOP3 0x140 are
-// v_mac_legacy_f32 and v_mad_legacy_f32 there, the first GFX10 parts'. The
-// console's generation has the fused v_fmac_legacy_f32 and v_fma_legacy_f32
-// at those opcodes (LLVM, `-mcpu=gfx1030`; `tests/llvm_oracle.rs`).
 
 pub(super) const SOP2: &[(u16, &str)] = &[
     (0x000, "s_add_u32"),
@@ -337,7 +332,7 @@ pub(super) const VOP2: &[(u16, &str)] = &[
     (0x003, "v_add_f32"),
     (0x004, "v_sub_f32"),
     (0x005, "v_subrev_f32"),
-    (0x006, "v_fmac_legacy_f32"),
+    (0x006, "v_mac_legacy_f32"),
     (0x007, "v_mul_legacy_f32"),
     (0x008, "v_mul_f32"),
     (0x009, "v_mul_i32_i24"),
@@ -662,7 +657,7 @@ pub(super) const VOPC: &[(u16, &str)] = &[
 ];
 
 pub(super) const VOP3: &[(u16, &str)] = &[
-    (0x140, "v_fma_legacy_f32"),
+    (0x140, "v_mad_legacy_f32"),
     (0x141, "v_mad_f32"),
     (0x142, "v_mad_i32_i24"),
     (0x143, "v_mad_u32_u24"),

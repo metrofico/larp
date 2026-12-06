@@ -1061,7 +1061,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     const PLAIN: &[&str] = &[
         "v_mov_b32", "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mul_legacy_f32",
         "v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32", "v_max_f32", "v_min_f32",
-        "v_fma_f32", "v_mad_f32", "v_fma_legacy_f32", "v_cvt_f32_u32", "v_cvt_f32_i32",
+        "v_fma_f32", "v_mad_f32", "v_mad_legacy_f32", "v_cvt_f32_u32", "v_cvt_f32_i32",
         "v_cvt_u32_f32", "v_cvt_i32_f32", "v_add_nc_u32", "v_sub_nc_u32", "v_subrev_nc_u32",
         "v_mul_lo_u32", "v_mul_hi_u32", "v_lshlrev_b32", "v_lshrrev_b32", "v_ashrrev_i32",
         "v_and_b32", "v_or_b32", "v_xor_b32", "v_not_b32", "v_lshl_add_u32", "v_add3_u32",
@@ -2157,16 +2157,6 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
         }
     }
     n
-}
-
-/// Whether the legacy multiply-adds are lowered fused ([`Lower::legacy_fma`]): only with
-/// `LARP_FMA_LEGACY=1`. Off unless asked for: the first session with the title on the
-/// fused form (RTX 5070 Ti, 2026-12-06) showed lighting in blocks and hair lit to
-/// blond in sunlight that the two-operation form of before did not, and which of this
-/// and the card's detiling did it is not yet told apart.
-fn fused_legacy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_FMA_LEGACY").is_some_and(|v| v == "1"))
 }
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -5014,33 +5004,6 @@ impl<'a> Lower<'a> {
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
-    }
-
-    /// `a × b + addend` with [`Self::legacy_mul`]'s product, as the console's fused
-    /// forms give it (`v_fma_legacy_f32`, `v_fmac_legacy_f32`): where a source of the
-    /// product is zero the product is +0 and the result the sum of it and `addend`;
-    /// elsewhere the fused multiply-add ([`Self::fmad`]). A source multiplied by itself
-    /// is the fused form for every value (the product of a zero by itself is +0).
-    ///
-    /// Without `LARP_FMA_LEGACY=1`: the product and the sum as two operations, each rounded, as
-    /// the first GFX10 parts' `v_mad_legacy_f32` gives it and as this was translated
-    /// before.
-    fn legacy_fma(&mut self, inst: &Inst, a: V, b: V, addend: V) -> V {
-        let c = self.cur;
-        if !fused_legacy() {
-            let m = self.legacy_mul(inst, a, b);
-            return self.s.m.bin(c, Bin::Add, m, addend);
-        }
-        let fused = self.fmad(a, b, addend);
-        if self.same_fsrc(inst, 0, 1) {
-            return fused;
-        }
-        let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        let sum = self.s.m.bin(c, Bin::Add, zero, addend);
-        self.s.m.select(c, z, sum, fused)
     }
 
     // ---- lane booleans ----
@@ -10339,7 +10302,7 @@ impl<'a> Lower<'a> {
                 let rf = self.as_float(r);
                 float(self, rf)
             }
-            "v_fmac_f32" | "v_mac_f32" | "v_fmac_legacy_f32" => {
+            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
@@ -10358,19 +10321,21 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                    _ => self.legacy_fma(inst, a, bb, acc),
+                    _ => {
+                        let m = self.legacy_mul(inst, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
+                    }
                 };
                 float(self, r)
             }
-            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" => {
+            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(inst, a, bb)
+                } else {
+                    self.s.m.bin(c, Bin::Mul, a, bb)
+                };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
-                float(self, r)
-            }
-            "v_fma_legacy_f32" => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.legacy_fma(inst, a, bb, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
