@@ -1799,6 +1799,10 @@ fn writable(at: usize) -> bool {
 #[path = "watch/journal_tests.rs"]
 mod journal_tests;
 
+#[cfg(test)]
+#[path = "watch/existing_heap_probe.rs"]
+mod existing_heap_probe;
+
 /// Diagnostics: every call of the kernel's write watch by the page range it
 /// asked about, so the calls a report counts are named: each range by the
 /// host copies' spans asked in it and the creation each lies in.

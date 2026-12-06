@@ -135,6 +135,16 @@ jobs:
         run: >
           cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
           pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_not_waited_for
+      # For one run: what the host's D3D12 answers when a heap is opened
+      # over memory reserved as title memory is. It prints, asserts nothing,
+      # and may end its process: a step of its own that fails no job.
+      - name: Probe of heaps opened over existing memory
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: >
+          cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
+          probe_heaps_opened_over_memory_reserved_as_title_memory_is
 
   release:
     name: Release
