@@ -319,7 +319,9 @@ fn pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_n
         assert!(Instant::now() < until, "the blobs' writer did not finish");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(created::list().iter().any(|l| l.key() == title.key()), "the creation is not listed under its pipeline's key");
+    let mut listed = false;
+    created::visit_list(|l| listed |= l.key() == title.key());
+    assert!(listed, "the creation is not listed under its pipeline's key");
     assert!(created::quads().contains(title.key()));
     let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     // (An adapter with no identity to keep entries under has them in the
