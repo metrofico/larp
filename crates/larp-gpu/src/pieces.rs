@@ -833,6 +833,7 @@ fn wait_for_room(len: u64) {
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
     if busy(&g) {
         add(WAITS, 1);
+        let _noted = crate::stall::doing(crate::stall::Doing::UploadRoom, len);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while busy(&g) {
             let left = until.saturating_duration_since(std::time::Instant::now());

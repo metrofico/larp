@@ -3638,8 +3638,11 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        if !unread.is_empty() {
+            let _noted = crate::stall::doing(crate::stall::Doing::TextureRead, unread.len() as u64);
+            for late in &unread {
+                read_late(late, true);
+            }
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {

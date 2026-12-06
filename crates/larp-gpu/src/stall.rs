@@ -15,6 +15,14 @@
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! The same thread says a hitch: a frame that begins `LARP_HITCH_MS`
+//! milliseconds or longer after the one before (500 by default; 0 turns it
+//! off; off with the stalls). While the frame stands it says each thread's
+//! wait as for a stall, and when the frame begins, how long it took and the
+//! run's hitches so far by what the longest wait was for ([`Hitches`]): a
+//! frame that stood for a pipeline, for texture uploads, for the card, or
+//! for nothing of ours.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -49,11 +57,20 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// A submission reading and detiling the texture uploads the texture
+    /// thread has not reached (argument: how many).
+    TextureRead,
+    /// Waiting for a submission to take the buffer uploads that wait, which
+    /// are over their bound (argument: the bytes to add).
+    UploadRoom,
 }
+
+/// How many [`Doing`] there are.
+const KINDS: usize = 14;
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; KINDS] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +83,8 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::TextureRead,
+            Doing::UploadRoom,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -174,6 +193,8 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::TextureRead => at!("textures: a submission reads its uploads"),
+        Doing::UploadRoom => at!("wait: room for buffer uploads"),
     })
 }
 
@@ -244,7 +265,75 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
-/// Starts the thread that watches for stalls, once.
+/// The milliseconds without a new frame from which that is said as a hitch
+/// (`LARP_HITCH_MS`, 500 by default; 0: never). The thread that watches
+/// looks every tenth of a second: a hitch's time is to that.
+fn hitch_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("LARP_HITCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500))
+}
+
+/// The hitches whose waits are said, thread by thread; every one is
+/// counted and has its line when it ends.
+const HITCHES_SAID: u64 = 500;
+
+/// The run's hitches: the frames that began [`hitch_ms`] or longer after
+/// the one before.
+#[derive(Default)]
+struct Hitches {
+    count: u64,
+    ms: u64,
+    /// The milliseconds by what the longest wait of ours was for when the
+    /// hitch was said (by [`Doing`]; `Nothing`: no thread of ours noted a
+    /// wait, so the title waits on its own or works).
+    by: [u64; KINDS],
+}
+
+impl Hitches {
+    /// No frame has begun for `stood_ms` since `frame`: says what each
+    /// thread of ours waits for; what the longest of those waits is for.
+    fn begins(&self, frame: u64, stood_ms: u64) -> Doing {
+        let (waits, idle) = waits();
+        if self.count < HITCHES_SAID {
+            tracing::info!(
+                "hitch: no frame begun for {stood_ms} ms (after frame {frame}); {}; {} threads of ours noted a wait \
+                 ({idle} more idle)",
+                crate::host::submitting_now(),
+                waits.len()
+            );
+            for wait in &waits {
+                tracing::info!("  hitch: {wait}");
+            }
+        }
+        waits.iter().max_by_key(|w| w.ms).map_or(Doing::Nothing, |w| w.what)
+    }
+
+    /// The frame began, `ms` after the one before; `cause` as
+    /// [`Self::begins`] gave it. Says the run's count so far, so that the
+    /// last such line of a log is the run's.
+    fn ends(&mut self, cause: Doing, ms: u64) {
+        self.count += 1;
+        self.ms += ms;
+        self.by[cause as usize] += ms;
+        let name = |kind: usize| match Doing::from(kind as u32) {
+            Doing::Nothing => "no wait of ours".to_owned(),
+            what => format!("{what:?}"),
+        };
+        let mut by: Vec<(usize, u64)> = self.by.iter().copied().enumerate().filter(|&(_, ms)| ms != 0).collect();
+        by.sort_unstable_by_key(|&(_, ms)| std::cmp::Reverse(ms));
+        let by: Vec<String> = by.iter().map(|&(kind, ms)| format!("{} {:.1} s", name(kind), ms as f64 / 1e3)).collect();
+        tracing::info!(
+            "hitch: a frame began after {ms} ms, longest wait of ours for {}; this run: {} hitches, {:.1} s, by \
+             longest wait: {}",
+            name(cause as usize),
+            self.count,
+            self.ms as f64 / 1e3,
+            by.join(", ")
+        );
+    }
+}
+
+/// Starts the thread that watches for stalls and hitches, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if after_s() == 0 {
@@ -258,14 +347,24 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut hitches = Hitches::default();
+            // What the longest wait was for when the hitch in hand was said.
+            let mut hitch = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
+                    if let Some(cause) = hitch.take() {
+                        hitches.ends(cause, since.elapsed().as_millis() as u64);
+                    }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
+                }
+                let stood_ms = since.elapsed().as_millis() as u64;
+                if hitch.is_none() && hitch_ms() != 0 && stood_ms >= hitch_ms() {
+                    hitch = Some(hitches.begins(frame, stood_ms));
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
@@ -332,32 +431,49 @@ fn name_of(thread: u32) -> String {
     }
 }
 
+/// A wait noted in a slot: what for, by which thread, and for how many
+/// milliseconds (to a tenth of a second: [`COARSE`]).
+struct Wait {
+    what: Doing,
+    thread: u32,
+    arg: u64,
+    ms: u64,
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Wait { what, thread, arg, ms } = self;
+        write!(f, "thread {thread} \"{}\": {what:?} at {arg:#x} for {ms} ms", name_of(*thread))
+    }
+}
+
+/// Every wait noted now, and how many threads are idle.
+fn waits() -> (Vec<Wait>, usize) {
+    let now = now_ms();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let mut waits = Vec::new();
+    let mut idle = 0;
+    for s in &SLOT[..taken] {
+        match Doing::from(s.what.load(Relaxed)) {
+            Doing::Nothing => {}
+            Doing::Idle => idle += 1,
+            what => waits.push(Wait {
+                what,
+                thread: s.thread.load(Relaxed),
+                arg: s.arg.load(Relaxed),
+                ms: now.saturating_sub(s.since.load(Relaxed)),
+            }),
+        }
+    }
+    (waits, idle)
+}
+
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {
     let now = now_ms();
-    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
-    let mut lines = Vec::new();
-    let mut idle = 0;
-    for s in &SLOT[..taken] {
-        let what = Doing::from(s.what.load(Relaxed));
-        match what {
-            Doing::Nothing => continue,
-            Doing::Idle => {
-                idle += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let thread = s.thread.load(Relaxed);
-        let arg = s.arg.load(Relaxed);
-        let at = format!("at {arg:#x}");
-        lines.push(format!(
-            "thread {thread} \"{}\": {what:?} {at} for {} ms",
-            name_of(thread),
-            now.saturating_sub(s.since.load(Relaxed))
-        ));
-    }
+    let (waits, idle) = waits();
+    let lines: Vec<String> = waits.iter().map(Wait::to_string).collect();
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();
