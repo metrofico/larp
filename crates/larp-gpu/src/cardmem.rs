@@ -180,6 +180,32 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Once a second (`crate::hostmem::second`): says in every build's log
+/// when the card's use passes the budget, the module comment's failure,
+/// and when it is back under the target. The account's line is a
+/// diagnostics log's (`crate::hostmem` `line`); without this one a plain
+/// log had long frames and no word of the card beside them.
+pub(crate) fn second() {
+    static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let Some(f) = figures() else { return };
+    let mb = |b: u64| b >> 20;
+    if !OVER.load(Relaxed) && f.used > f.budget {
+        OVER.store(true, Relaxed);
+        tracing::info!(
+            "card memory: the use passed the budget, {} of {} MB{} (time {} this run): the system moves what is past \
+             it to the PC's memory and frames get long while it lasts",
+            mb(f.used),
+            mb(f.budget),
+            if f.budget < f.system { " (--card-budget)" } else { "" },
+            TIMES.fetch_add(1, Relaxed) + 1,
+        );
+    } else if OVER.load(Relaxed) && f.used <= f.target() {
+        OVER.store(false, Relaxed);
+        tracing::info!("card memory: the use is back under the target, {} of {} MB", mb(f.used), mb(f.target()));
+    }
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
