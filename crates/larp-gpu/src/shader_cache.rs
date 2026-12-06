@@ -428,6 +428,8 @@ mod page_boundary;
 fn page_boundary_shader_cache_replays_dispatch() {
     use larp_shader::emit::{self, host::Host};
 
+    // (On a machine without a GPU: the software adapter of `LARP_WARP_DLL`.)
+    let _ = crate::host::test_adapter();
     let host = Host::new().expect("D3D12 host");
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

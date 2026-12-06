@@ -1909,7 +1909,13 @@ fn create() -> windows::core::Result<Host> {
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        #[cfg(test)]
+        if let Some(adapter) = test_adapter() {
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
+        if device.is_none() {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
@@ -1988,6 +1994,28 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// For the tests on a machine without a GPU (GitHub's): the software adapter
+/// of `LARP_WARP_DLL`, the full path of a `d3d10warp.dll` of Microsoft's
+/// package Microsoft.Direct3D.WARP, loaded by that path before anything of
+/// D3D12 is made, as the package's README has it (and as
+/// `larp-shader`'s `emit/buffer_tests.rs` does). Windows Server's own
+/// software adapter stops at shader model 6.2. `None` without the variable:
+/// the default adapter.
+#[cfg(test)]
+pub(crate) fn test_adapter() -> Option<IDXGIAdapter> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = std::env::var_os("LARP_WARP_DLL")?;
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; the module is never freed.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null(), "LARP_WARP_DLL {path:?} did not load: {}", std::io::Error::last_os_error());
+    });
+    // SAFETY: plain DXGI calls.
+    unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumWarpAdapter()).ok() }
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced

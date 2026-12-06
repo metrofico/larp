@@ -106,6 +106,21 @@ jobs:
           [System.IO.Compression.ZipFile]::ExtractToDirectory($package, "$env:RUNNER_TEMP\warp")
           "LARP_WARP_DLL=$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll" >> $env:GITHUB_ENV
       - run: cargo test --workspace --no-fail-fast
+      # The tests of larp-gpu that drive the layer's own host device with
+      # no title. They are `#[ignore]`d (a PC without D3D12 enhanced
+      # barriers has no such device) and run here by name, one at a time
+      # (several GPU tests at once on WARP have hung). `LARP_WARP`: the
+      # software adapter for larp-shader's test host too.
+      - name: Tests on the layer's host device
+        timeout-minutes: 15
+        env:
+          LARP_WARP: 1
+        run: >
+          cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
+          every_rebound_stride_table_lives_until_the_list_is_released
+          wait32_mask_on_guest_queues
+          page_boundary_shader_cache_replays_dispatch
+          readback_write_ranges_on_hardware
 
   release:
     name: Release
