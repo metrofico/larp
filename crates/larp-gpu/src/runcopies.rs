@@ -115,12 +115,12 @@ fn taken() -> ([u64; SUMS], [[u64; 2]; KINDS]) {
     (std::array::from_fn(|i| SUM[i].load(Relaxed)), std::array::from_fn(|k| [0, 1].map(|i| CALLS[k][i].load(Relaxed))))
 }
 
-/// For tests: a sum so far, and the calls of a kind so far.
-#[cfg(test)]
+/// A sum so far (`crate::framecosts` takes the guards' at each present).
 pub(crate) fn sum(of: Of) -> u64 {
     SUM[of as usize].load(Relaxed)
 }
 
+/// For tests: the calls of a kind so far.
 #[cfg(test)]
 pub(crate) fn calls(kind: Vm) -> u64 {
     CALLS[kind as usize][0].load(Relaxed)

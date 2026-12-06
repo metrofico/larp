@@ -152,6 +152,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Draws);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -898,6 +899,7 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         host.close();
@@ -905,6 +907,7 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1018,6 +1021,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1186,6 +1190,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1212,6 +1217,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1246,6 +1252,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     copy_resource(this, dst, src);
 }
 
@@ -1271,6 +1278,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1609,6 +1617,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1620,6 +1629,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1689,6 +1699,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -1739,6 +1750,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1784,6 +1796,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1863,6 +1876,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1870,6 +1884,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -1896,6 +1911,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -1948,6 +1964,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
@@ -1961,6 +1978,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -1971,6 +1989,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1988,6 +2007,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     reset(this, allocator, pipeline)
 }
 
@@ -2000,6 +2020,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
@@ -2330,6 +2351,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2519,6 +2541,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -2528,6 +2551,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -2537,6 +2561,7 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2567,11 +2592,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Lists);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

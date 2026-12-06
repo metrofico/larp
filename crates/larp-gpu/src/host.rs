@@ -12924,6 +12924,8 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// Where the frames' time goes (`crate::framecosts`).
+    costs: crate::framecosts::Costs,
 }
 
 impl Meter {
@@ -12942,6 +12944,7 @@ impl Meter {
             copies_said: None,
             caption: None,
             plots: Plots::new(),
+            costs: crate::framecosts::Costs::new(),
         }
     }
 
@@ -12981,10 +12984,28 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+        let before = self.presented.replace(now);
+        let us = before.map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        if let Some(us) = us {
             self.intervals.push(us);
             self.run.add(us);
+        }
+        // Before the lines below take their counts.
+        if crate::framecosts::on() {
+            self.costs.frame(
+                us,
+                &crate::framecosts::Counts {
+                    draws: crate::draw::drawn(),
+                    submissions: STARTED.load(Ordering::Relaxed),
+                    taken: [
+                        SUBMISSION_US[0].load(Ordering::Relaxed),
+                        SUBMISSION_US[1].load(Ordering::Relaxed),
+                        PREPARING[0].load(Ordering::Relaxed),
+                        COPY_BACK[0].load(Ordering::Relaxed),
+                        CARD_CLOCK_US[0].load(Ordering::Relaxed),
+                    ],
+                },
+            );
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13111,6 +13132,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        self.costs.taken();
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -13178,6 +13200,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             self.run.line();
+            self.costs.line();
             // The run's copies of title memory, once a minute.
             if self.copies_said.is_none_or(|said| said.elapsed() >= std::time::Duration::from_secs(60)) {
                 self.copies_said = Some(self.logged);
@@ -13580,6 +13603,7 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                crate::framecosts::swap_present(called.elapsed());
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }

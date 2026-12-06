@@ -1507,6 +1507,7 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
+    let _inside = crate::framecosts::enter(crate::framecosts::In::Upscaler);
     let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;

@@ -385,6 +385,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::framecosts::tick_begins();
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -402,6 +403,7 @@ pub fn tick_begin() {
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
+        crate::framecosts::add(crate::framecosts::Once::ReflexSleepUs, slept);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
     TICK.store(frame, Relaxed);
@@ -410,6 +412,7 @@ pub fn tick_begin() {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::framecosts::tick_ends();
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -433,6 +436,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::framecosts::role(crate::framecosts::Role::Render);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
