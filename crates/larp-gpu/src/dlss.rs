@@ -1430,8 +1430,10 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
+    let noted = crate::stall::doing(crate::stall::Doing::FeatureMake, 0);
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    drop(noted);
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.

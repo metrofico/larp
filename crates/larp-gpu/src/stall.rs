@@ -63,10 +63,15 @@ pub(crate) enum Doing {
     /// Waiting for a submission to take the buffer uploads that wait, which
     /// are over their bound (argument: the bytes to add).
     UploadRoom,
+    /// Having the upscaler's or the frame generator's feature made by its
+    /// library (argument: 0 the upscaler's, 1 the frame generator's): the
+    /// library's call returns when the feature is there, seconds at world
+    /// entry in the runs that had a hitch there with no wait of ours noted.
+    FeatureMake,
 }
 
 /// How many [`Doing`] there are.
-const KINDS: usize = 14;
+const KINDS: usize = 15;
 
 impl Doing {
     fn from(n: u32) -> Doing {
@@ -85,6 +90,7 @@ impl Doing {
             Doing::PipelineMake,
             Doing::TextureRead,
             Doing::UploadRoom,
+            Doing::FeatureMake,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -195,6 +201,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::TextureRead => at!("textures: a submission reads its uploads"),
         Doing::UploadRoom => at!("wait: room for buffer uploads"),
+        Doing::FeatureMake => at!("upscaler or frame generation: the library makes the feature"),
     })
 }
 
@@ -283,16 +290,17 @@ const HITCHES_SAID: u64 = 500;
 struct Hitches {
     count: u64,
     ms: u64,
-    /// The milliseconds by what the longest wait of ours was for when the
-    /// hitch was said (by [`Doing`]; `Nothing`: no thread of ours noted a
+    /// The milliseconds by what the longest wait of ours was for while
+    /// the hitch stood (by [`Doing`]; `Nothing`: no thread of ours noted a
     /// wait, so the title waits on its own or works).
     by: [u64; KINDS],
 }
 
 impl Hitches {
     /// No frame has begun for `stood_ms` since `frame`: says what each
-    /// thread of ours waits for; what the longest of those waits is for.
-    fn begins(&self, frame: u64, stood_ms: u64) -> Doing {
+    /// thread of ours waits for; what the longest of those waits is for,
+    /// and its milliseconds.
+    fn begins(&self, frame: u64, stood_ms: u64) -> (Doing, u64) {
         let (waits, idle) = waits();
         if self.count < HITCHES_SAID {
             tracing::info!(
@@ -305,13 +313,13 @@ impl Hitches {
                 tracing::info!("  hitch: {wait}");
             }
         }
-        waits.iter().max_by_key(|w| w.ms).map_or(Doing::Nothing, |w| w.what)
+        longest(&waits)
     }
 
-    /// The frame began, `ms` after the one before; `cause` as
-    /// [`Self::begins`] gave it. Says the run's count so far, so that the
+    /// The frame began, `ms` after the one before; `cause` is what the
+    /// longest wait noted while it stood was for, of `waited` ms. Says the run's count so far, so that the
     /// last such line of a log is the run's.
-    fn ends(&mut self, cause: Doing, ms: u64) {
+    fn ends(&mut self, cause: Doing, waited: u64, ms: u64) {
         self.count += 1;
         self.ms += ms;
         self.by[cause as usize] += ms;
@@ -323,14 +331,19 @@ impl Hitches {
         by.sort_unstable_by_key(|&(_, ms)| std::cmp::Reverse(ms));
         let by: Vec<String> = by.iter().map(|&(kind, ms)| format!("{} {:.1} s", name(kind), ms as f64 / 1e3)).collect();
         tracing::info!(
-            "hitch: a frame began after {ms} ms, longest wait of ours for {}; this run: {} hitches, {:.1} s, by \
-             longest wait: {}",
+            "hitch: a frame began after {ms} ms, longest wait of ours for {} ({waited} ms of it seen); this run: {} \
+             hitches, {:.1} s, by longest wait: {}",
             name(cause as usize),
             self.count,
             self.ms as f64 / 1e3,
             by.join(", ")
         );
     }
+}
+
+/// What the longest of `waits` is for, and its milliseconds.
+fn longest(waits: &[Wait]) -> (Doing, u64) {
+    waits.iter().max_by_key(|w| w.ms).map_or((Doing::Nothing, 0), |w| (w.what, w.ms))
 }
 
 /// Starts the thread that watches for stalls and hitches, once.
@@ -348,23 +361,34 @@ pub(crate) fn start() {
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
             let mut hitches = Hitches::default();
-            // What the longest wait was for when the hitch in hand was said.
-            let mut hitch = None;
+            // What the longest wait noted while the hitch in hand stands is
+            // for, and its milliseconds: as it was when the hitch was said,
+            // and as each look since found it (a wait that began after the
+            // hitch was said was in no line: one run's hitches at world
+            // entry, 2.2 to 2.6 s each, had "no wait of ours").
+            let mut hitch: Option<(Doing, u64)> = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
-                    if let Some(cause) = hitch.take() {
-                        hitches.ends(cause, since.elapsed().as_millis() as u64);
+                    if let Some((cause, waited)) = hitch.take() {
+                        hitches.ends(cause, waited, since.elapsed().as_millis() as u64);
                     }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
                 let stood_ms = since.elapsed().as_millis() as u64;
-                if hitch.is_none() && hitch_ms() != 0 && stood_ms >= hitch_ms() {
-                    hitch = Some(hitches.begins(frame, stood_ms));
+                match &mut hitch {
+                    None if hitch_ms() != 0 && stood_ms >= hitch_ms() => hitch = Some(hitches.begins(frame, stood_ms)),
+                    None => {}
+                    Some(most) => {
+                        let now = longest(&waits().0);
+                        if now.1 > most.1 {
+                            *most = now;
+                        }
+                    }
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
