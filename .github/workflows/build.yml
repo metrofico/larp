@@ -1,0 +1,107 @@
+name: build
+
+# Every push to main and every pull request: the tests that need no GPU, on
+# Linux, and the Windows builds with their tests. A tag `v*` also publishes
+# the builds as a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: Tests without a GPU (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: LLVM, the decoder's second source
+        run: sudo apt-get update && sudo apt-get install -y llvm
+      - run: cargo test -p larp-shader -p larp-formats -p larp-core
+      - run: cargo test -p larp-shader --test llvm_oracle -- --ignored
+
+  windows:
+    name: Windows builds
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain of rust-toolchain.toml
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Release build (to play)
+        run: cargo build --release -p larp
+      - name: Diagnostics build (debug-level logs, frame capture)
+        run: cargo build --profile diag -p larp --features diagnostics
+      # The layout of an UPDATE zip: extracted over a `Larp\` folder.
+      - name: Package
+        shell: pwsh
+        run: |
+          foreach ($kind in 'release', 'diag') {
+            $bin = "package/$kind/bin"
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            Copy-Item "target/$kind/larp.exe" $bin
+            Copy-Item target/shader-replace "$bin/shader-replace" -Recurse
+          }
+          Get-FileHash package/*/bin/larp.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v7
+        with:
+          name: larp-windows
+          path: package/release
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: larp-windows-diagnostics
+          path: package/diag
+          if-no-files-found: error
+
+  windows-tests:
+    name: Tests (Windows)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain of rust-toolchain.toml
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test --workspace
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [portable, windows, windows-tests]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+      - name: Zips and their SHA-256
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          (cd larp-windows && zip -qr "../larp-${tag}-windows-UPDATE.zip" bin)
+          (cd larp-windows-diagnostics && zip -qr "../larp-${tag}-windows-diagnostics-UPDATE.zip" bin)
+          {
+            echo "Built from \`${GITHUB_SHA}\`. No game files, code or assets."
+            echo
+            echo "Extract over an existing \`Larp\\\` folder: each zip replaces \`bin\\larp.exe\` and \`bin\\shader-replace\\\`."
+            echo "The diagnostics build logs at debug level and has the debugging switches; use it to report a problem."
+            echo
+            echo '```'
+            sha256sum larp-*.zip
+            (cd larp-windows && sha256sum bin/larp.exe | sed 's#bin/larp.exe#bin/larp.exe (release)#')
+            (cd larp-windows-diagnostics && sha256sum bin/larp.exe | sed 's#bin/larp.exe#bin/larp.exe (diagnostics)#')
+            echo '```'
+          } > notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" larp-*.zip --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file notes.md
