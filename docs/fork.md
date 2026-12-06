@@ -1532,3 +1532,309 @@ Sin comprobar:
 - La semilla con el título real en una instalación nueva: la prueba lo
   hace con 12 pipelines de juguete.
 - Wine/vkd3d-proton: solo se ejecutó en Windows.
+
+## Fase 8: adónde se va el tiempo de un frame
+
+Los tirones por pipelines casi han desaparecido, pero las escenas cargadas
+van a 18-20 fps (54 ms por frame, 5.800 draws) y de esos 54 ms el log solo
+explicaba unos 5 de «preparing» y a veces 12 de «on the GPU». **Esta fase
+solo mide.** No cambia nada de lo que se graba en una lista, se envía o se
+presenta, no toca `crates/larp-shader/src` (nadie retraduce) y no arregla
+nada: la fase 6 enseñó lo que cuesta cambiar sin evidencia.
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| Tres líneas `frame costs per frame since the last such line (...)` cada cinco segundos junto a la línea de fps, y una vez por minuto las mismas tres `over the run` y `over the run's frames of 50 ms or longer` (las últimas de un log son las de la ejecución). Módulo nuevo `crates/larp-gpu/src/framecosts.rs`; los demás archivos reciben una línea por punto de entrada | `LARP_FRAME_COSTS` (activo, uno de cada 8 frames con las llamadas frecuentes cronometradas; `0`/`off` no cronometra nada ni dice líneas; `all` todos los frames; un número desde 2, uno de cada tantos) | Pruebas unitarias en `framecosts.rs`: el texto y la aritmética de las tres líneas, el interruptor, los contadores que la línea de fps pone a cero; y una con hilos: las llamadas de un hilo llegan a las sumas del frame, una llamada dentro de otra cuenta una vez, el hueco del hilo se libera al terminar y su handle se cierra. Dónde corrieron: abajo | Las líneas mismas. Que medir no cuesta: `times between presents over the run` con `LARP_FRAME_COSTS=0` y sin él, misma escena |
+
+### Qué dice cada línea y cómo se mide
+
+Un «frame» es el tiempo entre el regreso de un present y el siguiente, y
+todo lo que cualquier hilo hizo en ese intervalo es de ese frame. El título
+graba el frame siguiente mientras envía este, así que las sumas son de un
+intervalo, no del trabajo de una imagen. Todo va dividido por los frames de
+la línea.
+
+**Línea 1** (todos los frames; lo que llega pocas veces por frame se
+cronometra siempre):
+
+- `N frames, X ms between presents; D draws, L title lists, S host
+  submissions`.
+- `the title's ExecuteCommandLists X ms`: tiempo de pared dentro de esa
+  llamada del título, todos los hilos (`queue.rs`). Los envíos se hacen en
+  el hilo del título que la llama, bajo el cerrojo de envíos: no hay un
+  hilo de envío propio de la capa.
+- `its queue and fence signals and waits`: `Signal`/`Wait` de cola y
+  `SetEventOnCompletion`/`Signal` de fence.
+- `its present X ms`: desde que el título llama a su present hasta que el
+  frame queda contado (`queue.rs` → `Host::present`): la copia al back
+  buffer, la generación de frames y el `Present` del swap chain que haga
+  ese hilo, y la espera por el cerrojo que comparte con el hilo que
+  reparte los frames generados.
+- `its waits for a frame event asleep X ms`: lo que duerme `frame::wait`
+  hasta el siguiente tic del intervalo que pidió el título. **Es el
+  limitador**: con `frame_rate=30` el intervalo es 33,333 ms.
+- `the swap chain's Present N calls X ms`: todas las llamadas a `Present`,
+  las del título y las del hilo de la generación de frames (`host.rs`,
+  `dlssfg.rs`). Con generación 3x deben salir 3 por frame.
+- `submissions: preparing / title memory's copies / waiting for the card /
+  copying back`: los contadores que ya tenía la línea de fps
+  (`SUBMISSION_US`, `PREPARING`, `COPY_BACK` de `host.rs`), ahora también
+  por frame lento. **«waiting for the card» es el «on the GPU» de la línea
+  de fps: solo el tiempo que el hilo que envía se queda parado en un
+  fence.** Con los envíos por adelantado (`late()`, lo normal) casi nunca
+  espera, y por eso salía 0,0: no es tiempo de GPU.
+
+**Línea 2** (todos los frames):
+
+- `the game tick X ms (Y of it the driver's sleep before it)`: el tick del
+  juego en el hilo de actualización del título (gancho `ingame_tick`), con
+  lo que duerme Reflex antes (`reflex.rs`). El tick incluye la espera de
+  ese hilo por el hilo de render, así que suele valer lo que el frame.
+- `the card had work of ours queued X ms (P% of the frame)`: el frame
+  menos el tiempo en que ninguna de las dos colas del host tenía nada
+  nuestro pendiente (`CARD_CLOCK_US`, el reloj de la tarjeta que ya
+  alimentaba el porcentaje del panel F9 y que el log solo decía en nivel
+  debug). **Es la medida de GPU de esta fase**: cerca del 100 % la tarjeta
+  es el límite; muy por debajo, la tarjeta espera a la CPU. Incluye la
+  evaluación de DLSS y la generación de frames (van por nuestras colas);
+  no las separa.
+- `processor time: the process X ms, of it the K threads that have called
+  the layer Y ms (update, render, presenting; the busiest)`: tiempo de
+  procesador (`GetProcessTimes`, `GetThreadTimes`) del proceso y de cada
+  hilo que ha llamado a la capa, leído en cada present. El hilo de
+  actualización es el que ejecuta el tick; el de render, el que publica el
+  token del frame; «presenting», el que presenta. `the busiest` es el hilo
+  con más procesador en esos frames. **Un hilo cuyo procesador por frame
+  se acerca al tiempo del frame es el cuello.** El paso de esa
+  contabilidad puede ser tan grueso como la interrupción de reloj del
+  sistema (no comprobado): vale como media de muchos frames.
+- `writes the guards took N, X ms`: escrituras del título a memoria
+  vigilada que atiende el manejador de la capa (ya contadas por la fase 2);
+  es tiempo de la capa dentro del código del título.
+
+**Línea 3** (solo los frames cronometrados, uno de cada 8; dice cuántos y
+su propio tiempo entre presents):
+
+- por grupo, `X ms in N calls`, suma de todos los hilos: `list state and
+  draws` (los métodos de lista que pasan por `list::with_state`: estado,
+  draws, dispatches; aquí dentro está también la petición del pipeline de
+  cada draw), `other list calls` (reset, close, barreras, copias, clears,
+  consultas, indirectos, escrituras y esperas de valor), `views`
+  (`descriptor.rs`), `resources` (`resource.rs`: crear, mapear, liberar),
+  `pipelines` (`pipeline.rs`: las creaciones del título), `the upscaler's
+  dispatch` (la llamada de CPU que graba DLSS en la lista del título).
+- `list calls came from T threads, X ms summed (R of the frame's time; Y
+  ms on the busiest)`: cuántos hilos grabaron, la suma de su tiempo en
+  llamadas de lista, esa suma dividida por el tiempo del frame (lo
+  paralela que fue la grabación: 1,00 es un hilo ocupado todo el frame) y
+  el hilo que más tuvo.
+- `in any call of the layer by thread: update, render, presenting, the
+  others`: tiempo de pared dentro de cualquier llamada de las de arriba,
+  por papel del hilo (al que presenta se le suman su present y su sueño
+  del limitador).
+
+Qué queda **fuera** de «dentro de la capa», y por tanto contado como
+código del título: las llamadas del runtime de `larp-hle` (archivos y
+DirectStorage, mapeo de memoria, esperas, entrada, audio), el manejador de
+las guardas (se dice aparte), las consultas al dispositivo y al adaptador,
+y lo que hacen los desvíos de `apps/larp` alrededor de funciones del
+título. «Dentro» es la superficie D3D12.X marcada, no todo el HLE.
+
+Por qué uno de cada 8: cada método de lista es una llamada (decenas de
+miles por frame) y upstream midió que leer el reloj en cada bind era el
+4 % de las muestras de los hilos de grabación (`host.rs`, `COARSE_MS`).
+En los frames no cronometrados cada llamada paga la lectura de una
+bandera; en los cronometrados, dos lecturas de reloj y una suma en un
+hueco propio del hilo (sin sumas atómicas compartidas). La línea 3 dice
+las llamadas: a unas decenas de nanosegundos cada una se puede estimar lo
+que el propio cronometraje añade a esos frames.
+
+### Comprobado, y dónde
+
+En el PC del usuario (RTX 5070 Ti, sin ninguna `LARP_*` en el entorno,
+`larp.exe` sin correr), commit `fdef811`:
+
+- `cargo build --release -p larp`: bien, 76 s; ningún aviso nombra
+  `framecosts.rs`.
+- `cargo test -p larp-gpu --lib framecosts -- --nocapture`: las 4 pruebas
+  `ok` (las tres puras y la de hilos, que abre y cierra el handle de un
+  hilo real).
+- `cargo test --workspace --no-fail-fast`: bien, 51 s (larp 30, larp_core
+  23, larp_formats 38, larp_game 61, larp_gpu 132, larp_hle 97,
+  larp_loader 3, larp_shader 6; ningún fallo).
+
+La parte pura (texto y aritmética) se ejecutó además en Linux desde una
+copia. **Con el juego no se ha ejecutado**: ninguna de las líneas se ha
+visto con un frame real.
+
+### Lo que ya dice el log del 6 de diciembre
+
+Leído en el PC del usuario (solo lectura) para situar la medición:
+
+- Con `frame_rate=30` el título pidió 33,333 ms y la mediana fue 33,3 ms:
+  ahí el tope era el limitador. A las 21:32 el usuario lo pasó a 60 en el
+  menú (el título pidió 16,667 ms) y **la escena cargada siguió a 18-23
+  fps** (43,6-54,6 ms, 5.460-5.840 draws, mediana entre presents 45-51
+  ms). Es decir, en esa escena el límite no es el limitador: son 45-55 ms
+  de verdad.
+- Sin tope, «on the GPU» (el hilo que envía parado en un fence) sube a
+  8,6-17,4 ms por frame; con el tope a 30 era 0,0. Algo de espera por la
+  tarjeta hay, pero no explica el frame.
+- `thread placement: ... bound="0-1, 10-13, 22-23" free="0-23"`: los hilos
+  del título y los de frame de la capa están atados a **8 de los 24
+  procesadores** (los núcleos de rendimiento). El proceso ocupaba unos 8,5
+  núcleos jugando. No prueba nada, pero es el primer A/B que hacer:
+  `LARP_CORES=free` (tabla de abajo).
+- La generación de frames es la propia de la capa sobre NGX (`DLSS frame
+  generation: on, 2 generated to each frame of the title (3x)`); ninguna
+  línea de Streamline.
+
+### Qué se buscó antes de escribirlo
+
+- `copystat.rs` ya tiene el tiempo de las llamadas de lista por hilo, el
+  procesador de los hilos que envían y una «frame account», pero solo en
+  el build de diagnóstico y en nivel debug.
+- `framewaits.rs` cronometra las llamadas de cola del título y sus
+  `Sleep`, y `cardzones.rs` el tiempo de la tarjeta por lo que corrió con
+  consultas de timestamp de D3D12: solo con `LARP_CARD_TIMES`, que cambia
+  dónde toman timestamps las listas. Por eso no puede ir activo por
+  defecto, y por eso **no se añadieron consultas de timestamp**: se saca a
+  la luz el reloj de la tarjeta, que corre en todos los builds.
+- El panel F9 (`overlay/perf.rs`): fps y ms del título en el último
+  segundo, entre paréntesis la tasa presentada con generación de frames,
+  los peores 1 % y 0,1 % del último minuto, el porcentaje ocupado de la
+  tarjeta (del mismo reloj), los MB copiados y la memoria. No desglosa el
+  frame.
+- Zonas de Tracy: existen para todo el camino (`submitzones.rs`), pero
+  piden el build con el feature `tracy`.
+
+### Lo que responde el código a las preguntas del usuario
+
+**Qué limita hoy los fps.** El título pide su intervalo de frame a la capa
+(`frame.rs`, `set_interval`; línea `frame interval: asked by the title`) y
+antes de cada present espera el evento de flip; `frame::wait` duerme hasta
+el siguiente tic de ese reloj. El intervalo sale del ajuste `frame_rate`
+(`larp-game/src/settings.rs`, campo `0x660`, «the frame interval it asks
+for and the least step of its game clock»; valores 30, 40 y 60). En el log
+del usuario: con `frame_rate=30` el título pidió 33,333 ms; al pasarlo a
+60 en el menú pidió 16,667 ms en el acto. Es decir, **con 30 el tope es 30
+exacto y lo pone ese sueño**; con 60 el tope es 60 y un frame más largo
+que un tic no espera al siguiente (`frame.rs`: una espera por un evento
+que ya pasó termina en el acto), así que no hay escalones de 30/20/15.
+`desired_fps` no limita nada que se haya encontrado («no reader of it was
+found», `settings.rs`). `sync_interval` solo actúa con el tope a 0. Reflex
+(`reflex=on`) añade el sueño del driver antes del tick
+(`LARP_REFLEX_SLEEP=0` lo quita y deja los marcadores). **Para permitir 40
+o más: `frame_rate = 60` (o 40).** Con 30 nunca pasará de 30.
+
+**Series S frente a Series X.** El perfil cambia lo que el título lee como
+tipo de consola (`larp-hle/src/modules/xsystem.rs`) y su memoria
+(`larp-gpu/src/console.rs`: 7.776 MiB frente a 10 + 3,5 GiB). El título
+elige por ese tipo su tamaño de salida: 1920x1080 en S, 3840x2160 en X
+(`larp-hle/src/settings/look.rs`, `output_size`; `docs/faq.md`). No se
+encontró en el repo nada que diga que el perfil cambie el objetivo de fps
+del título: el intervalo sale de `frame_rate` en los dos. Si el título
+baja calidad o distancia de dibujado en S por su cuenta, no está descrito
+en el código: sin comprobar.
+
+**Generación de frames 3x y los «fps».** Los fps del título de la ventana
+y de la línea `host:` cuentan los present **del título** (`Meter::frame`
+en `host.rs`), no los frames presentados. Con 3x, por cada frame del
+título la capa genera dos y los enseña un hilo propio a pasos iguales del
+tiempo de frame del título (`dlssfg.rs`, `pacer`); el present del título
+no espera por ellos. 18 fps en el título son unos 54 presentados; el panel
+F9 enseña la tasa presentada entre paréntesis (`overlay/perf.rs`,
+`PRESENTS`). La generación en uso es la propia de la capa sobre NGX (el
+log no tiene ninguna línea de Streamline). Para llegar a «40 fps» de
+título hacen falta 25 ms por frame.
+
+**`tearing=false` y el swap chain de 3840x2160.** El tamaño del swap chain
+es el del mayor plano que presenta el título, salvo que se fije
+(`output_mode.rs`, `for_planes`; se fija con el ajuste `resolution` o
+`LARP_RESOLUTION`, que es **el tamaño de salida del título**, no solo el
+de la ventana). En S la escena es 1920x1080 pero el título presenta además
+un plano de interfaz mayor, y el swap chain sale de 3840x2160. Como es
+mayor que el monitor (2560x1600), `host.rs` (`presenter`, `oversized`)
+apaga `ALLOW_TEARING`. Lo que cuesta de más en cada present, por el
+código: la escena se **dibuja** escalada al back buffer de 4K en vez de
+copiarse (`planes::record`), con la interfaz encima, y eso tres veces por
+frame del título con 3x; y el sistema reduce 4K al panel. Es trabajo de
+GPU pequeño por present, pero **no está medido**; está dentro de «the card
+had work of ours queued» y de «the swap chain's Present». No hay un ajuste
+que cambie solo el swap chain sin cambiar la salida del título.
+
+**Dónde corren los hilos.** No se preguntó, pero pesa: con `LARP_CORES`
+sin definir (`fast`) los hilos del título y los hilos de frame de la capa
+se atan a los núcleos «mejores» del host (`larp-hle/src/modules/placement.rs`):
+en el Core Ultra 9 275HX del usuario, 8 procesadores de 24 (`bound="0-1,
+10-13, 22-23"` en su log). El título reparte sus hilos pensando en 14
+procesadores de consola. Es un interruptor que
+ya existe (`LARP_CORES=free` no ata nada) y no cambia la imagen: entra en
+la tabla de abajo.
+
+### Tabla de decisión
+
+Leer las tres líneas `over the run's frames of 50 ms or longer` (y las de
+cinco segundos de una escena lenta). Primero, que el tope no sea el
+limitador: `frame_rate = 60`.
+
+| Lo que digan las líneas | Diagnóstico | Paso siguiente | Qué puede dar, siendo realistas |
+|---|---|---|---|
+| `waits for a frame event asleep` de varios ms y el frame igual al intervalo | Manda el limitador | `frame_rate = 60` | Hasta el límite siguiente; con 30 no hay nada que ganar |
+| `card had work of ours queued` cerca del 100 % del frame, y ningún hilo cerca del tiempo del frame en procesador | Manda la GPU | Una sesión con `LARP_CARD_TIMES=1` (ya existe) para ver qué pases; probar generación 2x y apagada, modo de DLSS, y `resolution = 1920x1080` para un swap chain del tamaño de la escena; vigilar `card memory: the use passed the budget` (11,1-11,5 de 10,9 GB ya pasó una vez por sesión) | Lo que permita bajar la carga de la tarjeta sin tocar calidad: poco. La tarjeta iba al 58-77 % y 52-78 W de 85, así que este caso no es el esperado |
+| `list state and draws` + `other list calls` en el hilo más cargado (`on the busiest`) o en el de render (`in any call of the layer by thread: render`) son buena parte del procesador de ese hilo, y ese hilo está cerca del tiempo del frame | Manda la grabación de la capa | Perfil con el build `tracy` de la ruta por draw (`draw.rs`: tablas de descriptores, estado, petición de pipeline) y optimizar con interruptor A/B lo que salga | Proporcional: si la capa es 30 de 54 ms en ese hilo, reducirla a la mitad da unos 39 ms (25 fps). 40 fps exigirían quitarla casi entera |
+| `the title's ExecuteCommandLists` + `its present` cerca del tiempo del frame y `presenting` alto en procesador | Manda el hilo que envía | Mirar `submissions: preparing` y las líneas de la fase 2 (`title memory's copies over the run`); si es `its present` y `the swap chain's Present`, el swap chain mayor que el monitor y los tres present por frame | Lo que pese «preparing» (hoy 4-6 ms de 54: poco) |
+| El hilo de actualización o el de render gastan en procesador casi el frame entero y la capa es poca parte de ello (`update`/`render` de la línea 3 pequeños frente a los de la línea 2) | Manda el código del título | Nada en la capa lo acelera. Probar `LARP_CORES=free` y `title` (dónde corren sus hilos); bajar draws con ajustes del título cambia la imagen | **El suelo.** El build de upstream del usuario, con tope a 60, dio una mediana de 30,7 fps en juego: es coherente con este caso |
+| El proceso gasta muchos núcleos (`the process` de varias veces el frame) pero ningún hilo llega al frame, la tarjeta no está llena y el limitador no duerme | Los hilos del título se esperan entre sí, o compiten por núcleos | `LARP_CORES=free` frente al valor por defecto (misma escena, comparar `times between presents`); una sesión con `LARP_CARD_TIMES=1` da `the title's own Sleep calls` (esperas activas del título) | Desconocido: si era reparto de núcleos, puede ser mucho; si son esperas del título, nada |
+
+El caso honesto: el código de la consola corre nativo y la capa no lo
+puede acelerar. Si las líneas dicen que el hilo de actualización o el de
+render del título están ocupados todo el frame en su propio código, 40 fps
+con esta escena y este perfil no dependen de la capa.
+
+### Qué mandar de la siguiente sesión
+
+Con `frame_rate = 60` y una escena de las lentas (un par de minutos):
+
+- las tres últimas líneas `frame costs per frame over the run (...)` y las
+  tres últimas `frame costs per frame over the run's frames of 50 ms or
+  longer (...)`;
+- de la escena lenta, dos o tres grupos de `frame costs per frame since
+  the last such line` con su línea `host: N fps` de al lado;
+- la última `times between presents over the run`;
+- la línea `thread placement:` del arranque y las `frame interval: asked
+  by the title`;
+- si se prueba `LARP_CORES=free` o `LARP_FRAME_COSTS=0`: lo mismo de esa
+  sesión, misma escena.
+
+No se hizo, y por qué:
+
+- Ningún arreglo: nada de lo leído es a la vez costoso con certeza y
+  demostrablemente idéntico sin el juego.
+- Consultas de timestamp propias por frame: arriba. La GPU por pases ya
+  existe (`LARP_CARD_TIMES`).
+- Separar el tiempo de GPU de DLSS y de la generación de frames: van por
+  las mismas colas; `LARP_CARD_TIMES` nombra los trabajos de la capa.
+- Marcar las llamadas de `larp-hle` (archivos, memoria, esperas): son
+  cientos de puntos de entrada y la mayoría no las hacen los hilos del
+  frame; quedan contadas como código del título, y se dice.
+- Cronometrar todas las llamadas en todos los frames: el coste no se pudo
+  demostrar despreciable a 6.000 draws; `LARP_FRAME_COSTS=all` lo hace.
+- Envolver las tablas de métodos con un trampolín genérico: pediría
+  ensamblador por firma; se marcó cada función con una línea.
+- Tiempo de procesador por ciclos (`QueryThreadCycleTime`): más fino, pero
+  pasar ciclos a tiempo no está garantizado; se usa la contabilidad del
+  sistema y se promedia.
+- Cambiar `LARP_CORES`, el tope o el tamaño del swap chain: son decisiones
+  que la medición tiene que justificar.
+
+Sin comprobar:
+
+- Todo con el título: las líneas no se han visto con un frame real.
+- Lo que añade el cronometraje a los frames cronometrados, y que el
+  conjunto no mueva `times between presents`.
+- Que los papeles (update, render, presenting) caigan en hilos distintos
+  como dice el código de los ganchos; fuera del juego (menú, carga) el
+  tick no corre y sale 0.
+- El paso real de `GetThreadTimes` en el PC del usuario.
+- Wine/vkd3d-proton: solo Windows.
