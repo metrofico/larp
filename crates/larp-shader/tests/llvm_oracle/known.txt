@@ -1,0 +1,168 @@
+# What differs today between our decoder and LLVM's (`llvm_oracle.rs`), one
+# line per candidate as the test says it. Lines starting with `#` are notes.
+
+# Named as the generation before: on this one LLVM has the fused forms in
+# their place (`-mcpu=gfx1010` gives our names, `-mcpu=gfx1030` these). The
+# translation multiplies and adds in two steps for our names (`lower.rs`).
+VOP2 0x6: we read v_mac_legacy_f32, LLVM reads v_fmac_legacy_f32
+VOP3 0x106: we read v_mac_legacy_f32, LLVM reads v_fmac_legacy_f32
+VOP3 0x140: we read v_mad_legacy_f32, LLVM reads v_fma_legacy_f32
+VOP2 0x6 literal: we read v_mac_legacy_f32, LLVM reads v_fmac_legacy_f32
+VOP3 0x140 literal: we read v_mad_legacy_f32, LLVM reads v_fma_legacy_f32
+
+# Opcodes LLVM names that our tables lack: a program with one does not
+# translate.
+MIMG 0x61: not in our tables, LLVM reads image_gather4h
+MIMG 0xe8: not in our tables, LLVM reads image_sample_cd_g16
+MIMG 0xe9: not in our tables, LLVM reads image_sample_cd_cl_g16
+MIMG 0xea: not in our tables, LLVM reads image_sample_c_cd_g16
+MIMG 0xeb: not in our tables, LLVM reads image_sample_c_cd_cl_g16
+MIMG 0xec: not in our tables, LLVM reads image_sample_cd_o_g16
+MIMG 0xed: not in our tables, LLVM reads image_sample_cd_cl_o_g16
+MIMG 0xee: not in our tables, LLVM reads image_sample_c_cd_o_g16
+MIMG 0xef: not in our tables, LLVM reads image_sample_c_cd_cl_o_g16
+VOP3P 0x18: not in our tables, LLVM reads v_dot8_i32_i4
+VOP3 0x200: not in our tables, LLVM reads v_interp_p1_f32
+VOP3 0x201: not in our tables, LLVM reads v_interp_p2_f32
+VOP3 0x202: not in our tables, LLVM reads v_interp_mov_f32
+VOP3P 0x18 literal: not in our tables, LLVM reads v_dot8_i32_i4
+
+# Lengths: the source field of these is not an operand that can be a
+# literal, and we take the literal's code in it for one.
+SOP1 0x1f literal: s_getpc_b64: 2 dwords for us, 1 for LLVM
+VOP3 0x343 literal: v_interp_p1lv_f16: 3 dwords for us, 2 for LLVM
+VOP3 0x35a literal: v_interp_p2_f16: 3 dwords for us, 2 for LLVM
+
+# We name it and LLVM reads none of the forms tried. Opcodes of older
+# generations still in our table, an encoding an opcode does not have (one
+# of VOP2 only, in VOP3), and opcodes whose operands the forms do not reach
+# (the ray intersections).
+VOP2 0x1f: we read v_mac_f32, LLVM reads no instruction
+VOP2 0x20: we read v_madmk_f32, LLVM reads no instruction
+VOP2 0x21: we read v_madak_f32, LLVM reads no instruction
+SMEM 0x5: we read s_scratch_load_dword, LLVM reads no instruction
+SMEM 0x6: we read s_scratch_load_dwordx2, LLVM reads no instruction
+SMEM 0x7: we read s_scratch_load_dwordx4, LLVM reads no instruction
+SMEM 0x10: we read s_store_dword, LLVM reads no instruction
+SMEM 0x11: we read s_store_dwordx2, LLVM reads no instruction
+SMEM 0x12: we read s_store_dwordx4, LLVM reads no instruction
+SMEM 0x15: we read s_scratch_store_dword, LLVM reads no instruction
+SMEM 0x16: we read s_scratch_store_dwordx2, LLVM reads no instruction
+SMEM 0x17: we read s_scratch_store_dwordx4, LLVM reads no instruction
+DS 0x18: we read ds_gws_sema_release_all, LLVM reads no instruction
+SMEM 0x18: we read s_buffer_store_dword, LLVM reads no instruction
+DS 0x19: we read ds_gws_init, LLVM reads no instruction
+SMEM 0x19: we read s_buffer_store_dwordx2, LLVM reads no instruction
+DS 0x1a: we read ds_gws_sema_v, LLVM reads no instruction
+SMEM 0x1a: we read s_buffer_store_dwordx4, LLVM reads no instruction
+DS 0x1b: we read ds_gws_sema_br, LLVM reads no instruction
+DS 0x1c: we read ds_gws_sema_p, LLVM reads no instruction
+DS 0x1d: we read ds_gws_barrier, LLVM reads no instruction
+SMEM 0x21: we read s_dcache_wb, LLVM reads no instruction
+MUBUF 0x26: we read buffer_load_format_d16_hi_x, LLVM reads no instruction
+MUBUF 0x27: we read buffer_store_format_d16_hi_x, LLVM reads no instruction
+SMEM 0x28: we read s_dcache_discard, LLVM reads no instruction
+SMEM 0x29: we read s_dcache_discard_x2, LLVM reads no instruction
+SMEM 0x2a: we read s_get_waveid_in_workgroup, LLVM reads no instruction
+SOP1 0x35: we read s_mov_fed_b32, LLVM reads no instruction
+DS 0x3f: we read ds_ordered_count, LLVM reads no instruction
+SMEM 0x40: we read s_buffer_atomic_swap, LLVM reads no instruction
+SMEM 0x41: we read s_buffer_atomic_cmpswap, LLVM reads no instruction
+SMEM 0x42: we read s_buffer_atomic_add, LLVM reads no instruction
+SMEM 0x43: we read s_buffer_atomic_sub, LLVM reads no instruction
+SMEM 0x44: we read s_buffer_atomic_smin, LLVM reads no instruction
+SMEM 0x45: we read s_buffer_atomic_umin, LLVM reads no instruction
+SMEM 0x46: we read s_buffer_atomic_smax, LLVM reads no instruction
+SMEM 0x47: we read s_buffer_atomic_umax, LLVM reads no instruction
+SMEM 0x48: we read s_buffer_atomic_and, LLVM reads no instruction
+SMEM 0x49: we read s_buffer_atomic_or, LLVM reads no instruction
+SMEM 0x4a: we read s_buffer_atomic_xor, LLVM reads no instruction
+SMEM 0x4b: we read s_buffer_atomic_inc, LLVM reads no instruction
+SMEM 0x4c: we read s_buffer_atomic_dec, LLVM reads no instruction
+SMEM 0x60: we read s_buffer_atomic_swap_x2, LLVM reads no instruction
+SMEM 0x61: we read s_buffer_atomic_cmpswap_x2, LLVM reads no instruction
+SMEM 0x62: we read s_buffer_atomic_add_x2, LLVM reads no instruction
+SMEM 0x63: we read s_buffer_atomic_sub_x2, LLVM reads no instruction
+SMEM 0x64: we read s_buffer_atomic_smin_x2, LLVM reads no instruction
+SMEM 0x65: we read s_buffer_atomic_umin_x2, LLVM reads no instruction
+SMEM 0x66: we read s_buffer_atomic_smax_x2, LLVM reads no instruction
+SMEM 0x67: we read s_buffer_atomic_umax_x2, LLVM reads no instruction
+SMEM 0x68: we read s_buffer_atomic_and_x2, LLVM reads no instruction
+SMEM 0x69: we read s_buffer_atomic_or_x2, LLVM reads no instruction
+SMEM 0x6a: we read s_buffer_atomic_xor_x2, LLVM reads no instruction
+SMEM 0x6b: we read s_buffer_atomic_inc_x2, LLVM reads no instruction
+SMEM 0x6c: we read s_buffer_atomic_dec_x2, LLVM reads no instruction
+DS 0x80: we read ds_add_src2_u32, LLVM reads no instruction
+SMEM 0x80: we read s_atomic_swap, LLVM reads no instruction
+DS 0x81: we read ds_sub_src2_u32, LLVM reads no instruction
+SMEM 0x81: we read s_atomic_cmpswap, LLVM reads no instruction
+DS 0x82: we read ds_rsub_src2_u32, LLVM reads no instruction
+SMEM 0x82: we read s_atomic_add, LLVM reads no instruction
+DS 0x83: we read ds_inc_src2_u32, LLVM reads no instruction
+SMEM 0x83: we read s_atomic_sub, LLVM reads no instruction
+DS 0x84: we read ds_dec_src2_u32, LLVM reads no instruction
+SMEM 0x84: we read s_atomic_smin, LLVM reads no instruction
+DS 0x85: we read ds_min_src2_i32, LLVM reads no instruction
+SMEM 0x85: we read s_atomic_umin, LLVM reads no instruction
+DS 0x86: we read ds_max_src2_i32, LLVM reads no instruction
+SMEM 0x86: we read s_atomic_smax, LLVM reads no instruction
+DS 0x87: we read ds_min_src2_u32, LLVM reads no instruction
+SMEM 0x87: we read s_atomic_umax, LLVM reads no instruction
+DS 0x88: we read ds_max_src2_u32, LLVM reads no instruction
+SMEM 0x88: we read s_atomic_and, LLVM reads no instruction
+DS 0x89: we read ds_and_src2_b32, LLVM reads no instruction
+SMEM 0x89: we read s_atomic_or, LLVM reads no instruction
+DS 0x8a: we read ds_or_src2_b32, LLVM reads no instruction
+SMEM 0x8a: we read s_atomic_xor, LLVM reads no instruction
+DS 0x8b: we read ds_xor_src2_b32, LLVM reads no instruction
+SMEM 0x8b: we read s_atomic_inc, LLVM reads no instruction
+SMEM 0x8c: we read s_atomic_dec, LLVM reads no instruction
+DS 0x8d: we read ds_write_src2_b32, LLVM reads no instruction
+DS 0x92: we read ds_min_src2_f32, LLVM reads no instruction
+DS 0x93: we read ds_max_src2_f32, LLVM reads no instruction
+DS 0x95: we read ds_add_src2_f32, LLVM reads no instruction
+SMEM 0xa0: we read s_atomic_swap_x2, LLVM reads no instruction
+SMEM 0xa1: we read s_atomic_cmpswap_x2, LLVM reads no instruction
+SMEM 0xa2: we read s_atomic_add_x2, LLVM reads no instruction
+SMEM 0xa3: we read s_atomic_sub_x2, LLVM reads no instruction
+SMEM 0xa4: we read s_atomic_smin_x2, LLVM reads no instruction
+SMEM 0xa5: we read s_atomic_umin_x2, LLVM reads no instruction
+SMEM 0xa6: we read s_atomic_smax_x2, LLVM reads no instruction
+SMEM 0xa7: we read s_atomic_umax_x2, LLVM reads no instruction
+SMEM 0xa8: we read s_atomic_and_x2, LLVM reads no instruction
+SMEM 0xa9: we read s_atomic_or_x2, LLVM reads no instruction
+SMEM 0xaa: we read s_atomic_xor_x2, LLVM reads no instruction
+SMEM 0xab: we read s_atomic_inc_x2, LLVM reads no instruction
+SMEM 0xac: we read s_atomic_dec_x2, LLVM reads no instruction
+DS 0xc0: we read ds_add_src2_u64, LLVM reads no instruction
+DS 0xc1: we read ds_sub_src2_u64, LLVM reads no instruction
+DS 0xc2: we read ds_rsub_src2_u64, LLVM reads no instruction
+DS 0xc3: we read ds_inc_src2_u64, LLVM reads no instruction
+DS 0xc4: we read ds_dec_src2_u64, LLVM reads no instruction
+DS 0xc5: we read ds_min_src2_i64, LLVM reads no instruction
+DS 0xc6: we read ds_max_src2_i64, LLVM reads no instruction
+DS 0xc7: we read ds_min_src2_u64, LLVM reads no instruction
+DS 0xc8: we read ds_max_src2_u64, LLVM reads no instruction
+DS 0xc9: we read ds_and_src2_b64, LLVM reads no instruction
+DS 0xca: we read ds_or_src2_b64, LLVM reads no instruction
+DS 0xcb: we read ds_xor_src2_b64, LLVM reads no instruction
+DS 0xcd: we read ds_write_src2_b64, LLVM reads no instruction
+DS 0xd2: we read ds_min_src2_f64, LLVM reads no instruction
+DS 0xd3: we read ds_max_src2_f64, LLVM reads no instruction
+MIMG 0xe6: we read image_bvh_intersect_ray, LLVM reads no instruction
+MIMG 0xe7: we read image_bvh64_intersect_ray, LLVM reads no instruction
+VOP3 0x102: we read v_dot2c_f32_f16, LLVM reads no instruction
+VOP3 0x10d: we read v_dot4c_i32_i8, LLVM reads no instruction
+VOP3 0x11f: we read v_mac_f32, LLVM reads no instruction
+VOP3 0x120: we read v_madmk_f32, LLVM reads no instruction
+VOP3 0x121: we read v_madak_f32, LLVM reads no instruction
+VOP3 0x12c: we read v_fmamk_f32, LLVM reads no instruction
+VOP3 0x12d: we read v_fmaak_f32, LLVM reads no instruction
+VOP3 0x137: we read v_fmamk_f16, LLVM reads no instruction
+VOP3 0x138: we read v_fmaak_f16, LLVM reads no instruction
+VOP3 0x13c: we read v_pk_fmac_f16, LLVM reads no instruction
+VOP3 0x141: we read v_mad_f32, LLVM reads no instruction
+VOP3 0x16b: we read v_mul_lo_i32, LLVM reads no instruction
+VOP3 0x182: we read v_readfirstlane_b32, LLVM reads no instruction
+VOP3 0x1e5: we read v_swap_b32, LLVM reads no instruction
+VOP3 0x1e8: we read v_swaprel_b32, LLVM reads no instruction
