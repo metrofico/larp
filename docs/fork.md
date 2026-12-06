@@ -28,6 +28,11 @@ Primera sesión real (RTX 5070 Ti Laptop). Medido:
   del todo (era el pelo). Los bloques siguen con los dos apagados: su
   causa no está establecida** (fase 6, con las pruebas que la deciden).
 - Sin explicar: un 4 % de frames de 50 a 100 ms sin espera de la capa.
+- **Fase 7** (variantes de máscara de quad creadas en el arranque, lista
+  semilla): comprobada en la tarjeta del usuario con pruebas, **no con el
+  juego**. El primer arranque tras actualizar tarda más, una vez (del
+  orden de 3 minutos de menú, estimado); `LARP_PIPELINE_VARIANTS_AHEAD=0`
+  lo evita.
 
 ## Cómo probar un build
 
@@ -1150,7 +1155,7 @@ no se puede saber sin el log nuevo.
 |---|---|---|---|
 | La línea `pipelines made by the title's threads in play` dice además, de los compilados y de los cargados con blob, cuántos eran de cada clase: variante que ninguna ejecución había pedido, variante que la lista tenía, creación del título que la lista no tenía, listado al que ningún hilo de trabajo había llegado, y creado en el arranque y liberado. También cuántas variantes nuevas eran de un pipeline conservado desde el arranque (lo que habría acertado crear sus variantes por adelantado), y los tiempos por partes separados para cargas y para compilaciones. La línea `a draw or dispatch waited for its pipeline in play` dice si era una variante | ninguno: son líneas | `kept_tests.rs` en GitHub escribe la línea | La línea entera de la siguiente sesión |
 | Un draw puede no esperar a su variante de máscara de quad: la crea un hilo de trabajo y entre tanto el draw se dibuja entero con el pipeline base (lo que `draw.rs` ya hace mientras una variante se crea) | `LARP_PIPELINE_QUAD_WAIT` (`1`, espera como siempre; **`0` no espera: por probar con el juego**) | `kept_tests.rs`: con el interruptor apagado la primera petición no espera ni crea, un hilo de trabajo la crea y es el mismo pipeline que recibe una petición que espera; la variante queda en la lista del siguiente arranque | Con `0`: los segundos de `PipelineMake` en la última línea `hitch:` y, en la imagen, objetos que aparecen o se desvanecen mostrándose enteros durante un instante la primera vez. Solo merece la pena si la línea de arriba dice que lo compilado eran variantes |
-| Prueba nueva, sin cambio de código: el arranque tras una retraducción. En `kept_tests.rs`: una creación apuntada con su registro, su variante pedida en un draw, las listas guardadas, **todas las entradas de blobs borradas** (un nombre que ninguna entrada tiene es lo que deja una retraducción) y los pipelines del proceso olvidados; `listed()` encola la creación y su variante, los hilos de trabajo compilan las dos (2 sin blob, 0 con blob), y el primer draw de la variante la encuentra hecha: no espera, no crea, y recibe el mismo pipeline que el draw de la primera ejecución | — | PC del usuario, en la RTX 5070 Ti: `LARP_SHADER_REPLACE=0 cargo test -p larp-gpu --lib pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_not_waited_for -- --ignored --test-threads=1 --nocapture`, `ok` en 0,39 s; su log: `those of the title's creations in earlier runs are queued listed=1 queued=1 quad_mask_variants=1`. La primera versión de la prueba falló ahí (su registro no llevaba los shaders); corregida en `54a6396`. También en GitHub, con WARP, en cada push | — |
+| Prueba nueva, sin cambio de código: el arranque tras una retraducción. En `kept_tests.rs`: una creación apuntada con su registro, su variante pedida en un draw, las listas guardadas, **todas las entradas de blobs borradas** (un nombre que ninguna entrada tiene es lo que deja una retraducción) y los pipelines del proceso olvidados; `listed()` encola la creación y su variante, los hilos de trabajo compilan las dos (2 sin blob, 0 con blob), y el primer draw de la variante la encuentra hecha: no espera, no crea, y recibe el mismo pipeline que el draw de la primera ejecución | — | PC del usuario, en la RTX 5070 Ti: `LARP_SHADER_REPLACE=0 cargo test -p larp-gpu --lib pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_not_waited_for -- --ignored --test-threads=1 --nocapture`, `ok` en 0,39 s; su log: `those of the title's creations in earlier runs are queued listed=1 queued=1 quad_mask_variants=1`. La primera versión de la prueba falló ahí (su registro no llevaba los shaders); corregida en `54a6396`. En GitHub **no pasaba** (ejecuciones 47692633448 y 47694917647: «no folder of blob entries to delete»): el adaptador por software no tiene identidad de driver, los blobs se quedan en el proceso y no hay carpeta que borrar. La fase 7 lo corrigió: ahí la prueba no cuenta las compilaciones del arranque y comprueba el resto | — |
 | La creación por adelantado de la fase 5 queda apagada | `LARP_PIPELINE_AHEAD` (`0`; `1` la enciende) | la prueba de la fase 5 sigue corriendo con el interruptor forzado | Nada: acertó 12 de 2.510, 1 de 2.419 y 53 de 4.976 encolados, reteniendo de 200 a 320 MB |
 
 La carga de un blob que tardó 699 ms (53 cargas, 1.450 ms): la lectura de
@@ -1211,3 +1216,315 @@ Del log de `LarpFork\logs` (o `larp.exe zip-logs`):
   en qué sitio), y el log de la de `PRUEBA-fork-como-el-oficial.bat`
   (`larp-PRUEBA-oficial-*.log`), con sus líneas `DLSS: feature made
   render=...` y `settings ...`.
+
+## Fase 7: las variantes por adelantado en el arranque y una lista semilla
+
+Lo que quedaba tras la fase 6 (sesión de 87.077 frames): 24 pipelines
+compilados desde cero con el frame parado (18,1 s, el más largo 2,2 s) y
+53 cargados desde su blob en el hilo del título (1,45 s, uno de 699 ms).
+Lo que ningún arranque puede tener hecho son las variantes de máscara de
+quad que ninguna ejecución pidió (el título solo las nombra en el draw) y
+los pipelines que el título crea por primera vez jugando. Esa sesión se
+jugó con un exe anterior a la línea que los clasifica, así que **sigue sin
+saberse cuántos de los 24 eran variantes**.
+
+Medido en el PC del usuario para dimensionar (solo lectura, sin lanzar el
+juego): `drawn-pipelines.txt` tiene 2.601 pipelines y 203 MB de blobs
+(82 KB de media, el mayor 412 KB); `quad-pipelines.txt`, 291. El arranque
+conserva los 2.601 (caben en 512 MB) y sobran unos 300 MB del presupuesto.
+Es decir: tras varias sesiones, solo a uno de cada nueve pipelines
+dibujados se le ha pedido alguna vez su variante.
+
+Las tres estrategias, juntas:
+
+| Estrategia | Interruptor y valor por defecto | Cambia la imagen | Qué cuesta |
+|---|---|---|---|
+| 1. Crear en el arranque la variante de cada pipeline conservado, aunque nadie la haya pedido | `LARP_PIPELINE_VARIANTS_AHEAD` (**activo**; `blob` = solo sus blobs; `0` = como antes) | No: es el mismo objeto que crearía el draw (prueba abajo) | Una vez: compilar unas 2.300 variantes en el menú, del orden de 3 minutos (estimado, abajo). Después, en cada arranque: cargarlas desde sus blobs (segundos) y hasta el resto del presupuesto en memoria (unos 190 MB estimados con la lista de hoy). Nueve de cada diez no se pedirán nunca, según la lista |
+| 2. Lista semilla: lo que dibujaron sesiones anteriores, llevado a otra instalación | El archivo `bin\pipeline-seed.txt`; sin archivo no hace nada. `LARP_PIPELINE_SEED=<archivo>` nombra otro, `=0` lo ignora. **No se distribuye ninguno** | No: mismos objetos, creados antes | En la instalación que la recibe: memoria dentro del mismo presupuesto y esas cargas en el menú. Solo sirve en una instalación sin historial propio (o con menos) |
+| 3. No esperar a la variante: el draw se dibuja entero con el pipeline base mientras un hilo de trabajo la crea (fase 6) | `LARP_PIPELINE_QUAD_WAIT` (`1`, espera; **`0` sigue por probar**) | **Sí**: objetos que aparecen o se desvanecen se ven enteros un instante la primera vez | Nada de tiempo. Con la 1 activa solo actúa sobre las variantes de pipelines no conservados |
+
+Se componen: la 2 decide qué pipelines se conservan en una instalación
+nueva, la 1 crea las variantes de todos los conservados (propios o de la
+semilla), y la 3, si se enciende, cubre lo que quede.
+
+### 1. Variantes por adelantado
+
+Qué pipelines pueden tener variante (leído en `pipeline/host.rs`,
+`HostPipeline::new` con `quad`, y `pipeline.rs`, `quad_translated` y
+`quad_mask_stage`): **todos los gráficos**, con dos excepciones.
+
+- Con etapa de píxel: la variante es la traducción del mismo programa que
+  empieza descartando los píxeles que la máscara deja fuera
+  (`larp_shader::emit::translate_quad_masked`). No hay variante si el
+  programa de píxel está sustituido por uno de `shader-replace`
+  (`Translated::replaced`) o no traduce.
+- Sin etapa de píxel (solo profundidad): se le añade una etapa de píxel
+  generada (`larp_shader::emit::quad_mask_ps`) a partir de la salida de su
+  primera etapa.
+- Los de cómputo no tienen.
+
+Que un draw pida la variante no depende del pipeline sino de que el título
+ponga una máscara de muestras por quad distinta de la del pipeline en ese
+draw (`draw.rs`, `quad_class_of`): no se puede saber antes. Por eso se
+crean las de todos los conservados y la línea de la ejecución dice cuántas
+se pidieron.
+
+Qué hace el arranque ahora (`make.rs`, `at_start`, `variants_ahead`):
+
+- Por cada pipeline gráfico que conserva para los draws de ejecuciones
+  anteriores, si ninguna lista tiene su variante, la encola también. Es el
+  mismo `Pending` que encontrará el draw (misma clave `quad_key`, por
+  `shared`) y lo crea la misma llamada (`Pending::make`,
+  `HostPipeline::new(.., true)`), con el mismo nombre de blob.
+- Las crean los hilos de trabajo **dentro de la retención del menú**,
+  contadas en la barra de progreso. Se eligió eso y no «después, a baja
+  prioridad»: fuera de la retención competirían con la carga del mundo y
+  el primer draw las esperaría igual; dentro, el coste es tiempo de menú
+  una vez y el resultado no depende de cuándo pulse el jugador.
+- Se conservan vivas dentro de lo que la lista deja del presupuesto
+  (`LARP_PIPELINE_KEEP_MB` menos los blobs de la lista), en el orden de la
+  lista, contando cada variante como el blob de su pipeline (el suyo no se
+  conoce hasta crearla). Al crearla se comprueba con su blob real que el
+  total no pasa de ese hueco (`guess_fits`); la que no cabe se libera y
+  queda su blob. Lo que no entra en el hueco se crea solo por su blob y en
+  los arranques siguientes ni se crea (el blob está).
+- No se intenta la de un pipeline cuyo programa de píxel está sustituido o
+  cuya traducción falla: quedaría un aviso en el log por algo que nadie
+  dibuja. Si un draw la pide, responde como antes.
+- Cada variante de un programa de píxel retiene además su traducción en
+  memoria, como todas las traducciones (`pipeline.rs`, `KEPT`): como mucho
+  una por pipeline conservado. Cuánto es no se midió.
+
+Coste estimado de la primera vez, sin medir: el arranque que compiló
+10.077 pipelines tardó 13 minutos (13 por segundo con 12 hilos de
+trabajo); a ese ritmo, 2.300 variantes son unos 3 minutos de menú. Después
+son cargas desde blob: las 53 medidas en hilos del título dieron 27 ms de
+media, que entre 12 hilos de trabajo serían unos 5 s por arranque.
+
+### 2. Lista semilla
+
+`drawn-pipelines.txt` y `quad-pipelines.txt` empiezan vacíos en una
+instalación nueva: la primera sesión del usuario en una carpeta nueva tuvo
+40 s de tirones por eso. Sus claves son hashes de los hashes de los
+shaders del título y del estado gráfico (`make::key_of`, `quad_key`): no
+llevan contenido del juego y son las mismas en cualquier PC.
+`created-pipelines.bin` y `created-shaders.bin` sí llevan bytes del título
+y **no se exportan nunca**; los blobs son del driver y no sirven en otro PC.
+
+- **Formato** (`crates/larp-core/src/pipeline_seed.rs`): texto. Primera
+  línea `larp-pipeline-seed 1`; luego `d <clave> <bytes del blob>` por
+  pipeline dibujado, en el orden de la lista (los de la última ejecución
+  primero), y `q <clave>` por pipeline con variante pedida. Una clave son
+  32 dígitos hexadecimales.
+- **Cómo se produce**: `larp.exe pipeline-seed` lee esas dos listas de la
+  caché de pipelines (`--from <carpeta>` para otra) y escribe
+  `pipeline-seed.txt` en la carpeta de encima de `bin` (`--out <archivo>`
+  para otro sitio). Se niega a escribir dentro del árbol de fuentes. Solo
+  copia líneas que son clave y tamaño.
+- **Dónde va**: junto a `larp.exe` de la otra instalación,
+  `bin\pipeline-seed.txt`.
+- **Qué hace el arranque** (`created::seed`, `make::listed`): la lee
+  detrás de las listas propias. Primero el historial de la instalación,
+  dentro del presupuesto; después, en lo que sobre, los pipelines de la
+  semilla que el historial no tiene. Sus variantes listadas se crean con
+  sus pipelines. Los tamaños de la semilla son de otro PC: lo conservado
+  por ella se limita además con los blobs reales, como las variantes.
+- **En una primera ejecución** la lista de creaciones está vacía y el
+  título crea todo su conjunto mientras carga. La semilla se aplica **a
+  cada creación según llega** (`make::created` → `at_start`): una búsqueda
+  en un conjunto por creación. El pipeline nombrado se crea y se conserva
+  en vez de liberarse, y su variante con él. Sin semilla ese camino no
+  existe: el comportamiento es el de antes.
+- La semilla no se copia a las listas propias: estas siguen siendo solo lo
+  que esta instalación dibujó, y un `pipeline-seed` hecho aquí no
+  reexporta la semilla recibida.
+- Un archivo de más de 4 MB, que no es texto o cuya primera línea es otra
+  se dice con un aviso y no se usa; las líneas que no son de la semilla se
+  saltan; como mucho 32.768 de cada clase. El arranque sigue.
+
+**No hay ninguna semilla en el repositorio ni en el build.** Distribuir
+una lista es decisión del usuario.
+
+### Qué demuestra la prueba
+
+`quad_mask_variants_made_at_the_start_and_seeded_pipelines_are_the_ones_first_draws_make_and_are_not_waited_for`
+(`make/variants_tests.rs`), sobre el dispositivo de la capa, con 12
+pipelines creados, dibujados y apuntados como en una primera ejecución:
+
+1. Arranque con el interruptor apagado: solo la variante listada se crea;
+   las demás ni se encolan, y la primera petición de una espera. Lo que
+   recibe ese draw es la referencia.
+2. Arranque con `blob`: los hilos de trabajo compilan las 10 variantes sin
+   lista (10 compilaciones exactas) y las liberan. La primera petición de
+   4 de ellas las crea desde ese blob (4 cargas, 0 compilaciones) y recibe
+   lo mismo que la creación directa de `HostPipeline::new(.., true)`, que
+   es la llamada del draw.
+3. Arranque activo: las 6 que siguen sin lista se crean y se conservan. Sus
+   primeras peticiones las encuentran: ninguna espera, ninguna creada por
+   el hilo que pide, ningún pipeline creado en el draw, y lo que recibe
+   cada una es igual campo a campo a la referencia. Quedan apuntadas para
+   el arranque siguiente.
+4. Una conservada «por si acaso» cuyo blob no cabe en el hueco se libera, y
+   su draw la crea como antes y recibe lo mismo.
+5. Primera ejecución de otra instalación con la semilla exportada de las
+   listas de esta: sin lista de creaciones, los 12 pipelines llegan por la
+   creación del título, se conservan sin que ningún draw los pida, sus
+   variantes también, y el que la semilla no nombra se libera como antes.
+   Las 24 primeras peticiones encuentran el suyo: ninguna espera ni crea.
+   Lo recibido es igual a lo que dibujó la primera instalación. Las listas
+   propias de la segunda acaban con sus 24 y nada más.
+
+Lo que **no** demuestra: las variantes de un programa de píxel real (los
+pipelines de la prueba solo tienen programa de vértices, así que su
+variante es la de la etapa de píxel generada; el otro camino pasa por las
+mismas funciones pero no se ejecutó aquí); tiempos; ni nada con el título.
+
+Pruebas puras: formato, exportación de ida y vuelta, archivo hostil y
+variable (`pipeline_seed.rs`, 6, corren en Linux); mezcla detrás de las
+listas propias, lectura de un archivo que no es semilla, elección de las
+variantes dentro del hueco (`created.rs`, 3); el interruptor y el límite
+por blobs reales (`make.rs`, 2); el subcomando (`pipelineseed.rs`, 1).
+
+### La carga de 699 ms y el hash del DXIL
+
+Una de las 53 cargas desde blob en hilos del título tardó 699 ms. Se miró
+si una carga vuelve a traducir o a calcular hashes en el hilo que pide:
+
+- No retraduce: la traducción queda en el `Shader` (`OnceLock`) desde que
+  el arranque creó el pipeline por primera vez.
+- Sí vuelve a calcular el nombre del blob (`blobs::name`: BLAKE3 del DXIL
+  de cada etapa) y el hash del blob leído. Lo primero cae en «the rest» de
+  la línea de esa sesión: **33,4 ms entre las 77 creaciones** (0,4 ms cada
+  una). Lo segundo está dentro de «reading entries»: 90,9 ms entre las 77.
+- Así que los 699 ms no son nuestros hashes: son la llamada de creación
+  del driver (16.097 ms de los 19.508) o una traducción (3.262 ms). **No
+  se cambió nada.** La línea de la fase 6 separa ya las partes de las
+  cargas de las de las compilaciones; la siguiente sesión dice cuál fue.
+
+### Comprobado, y dónde
+
+En el PC del usuario (RTX 5070 Ti, sin `LARP_WARP*`, `larp.exe` sin
+correr), commit `da1c4d5`:
+
+- `cargo build --release -p larp`: bien, 79 s.
+- La prueba nueva, en un proceso propio con `LARP_SHADER_REPLACE=0`:
+  `cargo test -p larp-gpu --lib quad_mask_variants_made_at_the_start_and_seeded_pipelines_are_the_ones_first_draws_make_and_are_not_waited_for -- --ignored --test-threads=1 --nocapture`:
+  `ok`, 0,42 s, a la primera. Su línea: `queued 18; kept 8, made for
+  their blob and released 10, ... made and released past the room 1; first
+  asks for a variant: found theirs kept 6, made theirs then from the blob
+  made ahead 5, of no list and none made ahead (misses, made then) 2; kept
+  and not asked for yet 2; pipelines only the seed list names: kept 22,
+  ... first asks that found theirs kept 12`.
+- Las dos pruebas que comparten código (`pipelines_kept_for_earlier_...`,
+  `released_pipelines_made_ahead_...`): `ok` las dos.
+- `cargo test --workspace --no-fail-fast`: bien, 58 s (larp 30, larp_core
+  23, larp_formats 38, larp_game 61, larp_gpu 128, larp_hle 97,
+  larp_loader 3, larp_shader 6; ningún fallo).
+- `larp.exe pipeline-seed --from ...\LarpFork\cache\pipelines --out
+  %TEMP%\...`: 2.601 líneas `d` y 291 `q`, 117.450 bytes, **ninguna línea
+  fuera del patrón** `larp-pipeline-seed 1 | d <32 hex> <número> | q <32
+  hex>`; el archivo se borró después. Con `--out` dentro del clon se niega
+  («inside the larp source tree») y no escribe nada. Las listas de la
+  instalación quedaron como estaban.
+
+En GitHub (adaptador por software): la prueba nueva pasó también
+(ejecución 47697623564). Esa ejecución quedó en rojo por la prueba de la
+fase 6 de arriba, que ya fallaba antes; corregida en el commit siguiente.
+
+### Qué verá el usuario al actualizar
+
+1. **El primer arranque tarda más en el menú, una vez**: la barra de
+   pipelines cuenta además las variantes (unas 2.300 con sus listas de
+   hoy) y las compila. Estimado: 3 minutos; no medido. Si se corta a
+   medias, el siguiente arranque sigue con las que falten.
+2. Los arranques siguientes cargan esas variantes desde sus blobs: unos
+   segundos más de menú (estimado), y hasta unos 190 MB más de memoria del
+   proceso (estimado por los blobs de sus pipelines; el máximo es lo que
+   sobre de `LARP_PIPELINE_KEEP_MB`).
+3. Jugando: si los pipelines compilados en mitad del juego eran variantes
+   de pipelines ya dibujados antes, dejan de compilarse en el draw. Si
+   eran pipelines que el título crea por primera vez jugando, o variantes
+   de pipelines nunca dibujados, esto no los toca (esos quedan apuntados
+   para el arranque siguiente, como antes).
+4. La imagen no cambia.
+
+Para volver a lo de antes: `LARP_PIPELINE_VARIANTS_AHEAD=0`. Para pagar
+solo el disco y no la memoria: `=blob` (la primera petición carga el blob
+en el hilo del título, milisegundos en vez de una compilación).
+
+Para hacer y usar una semilla: tras jugar, `bin\larp.exe pipeline-seed`
+escribe `pipeline-seed.txt` en la carpeta de la instalación (la de encima
+de `bin`); copiarlo a `bin\` de la otra instalación. En la propia no
+aporta nada: ya tiene sus listas.
+
+### Qué mandar de la siguiente sesión
+
+Del **primer** arranque tras actualizar y de una segunda sesión:
+
+- `pipelines: of the N kept for the draws of earlier runs, M have no quad
+  mask variant in the lists ...` (cuántas variantes son, cuántas se
+  conservan) y `pipelines: of N graphics pipelines the draws of earlier
+  runs asked for ...`.
+- `pipelines: those of the title's creations in earlier runs are queued
+  ... quad_mask_variants_made_ahead=...` y `pipelines: every queued one is
+  made, the title gets its input ...`, las dos **con su hora**: la
+  diferencia es lo que duró la retención (la primera vez, con las
+  compilaciones; la segunda, con las cargas).
+- La última `quad mask variants made at the start for the pipelines kept
+  from it ...` entera (4 renglones): `kept`, `found theirs kept`
+  (**aciertos**), `kept and not asked for yet` con sus MB
+  (**desperdicio**), `of no list and none made ahead (misses, made then)`
+  (**fallos**: variantes que aún se crean en un draw), `none to make`.
+- La última `pipelines made by the title's threads in play ...` entera:
+  ahora tiene seis clases; lo compilado debería quedar en «pipelines the
+  title created in this run that the list ... lacked» y poco más.
+- La última `pipelines asked for by draws and dispatches this run`, las
+  líneas `hitch:` y `times between presents over the run`.
+
+Cómo leerlo: si «found theirs kept» es una pequeña parte de «kept», la
+memoria se gasta en vano y conviene `=blob`; si «misses» sigue alto, los
+fallos son variantes de pipelines que no estaban en la lista de dibujados
+y ahí solo sirve la estrategia 3 o una semilla.
+
+No se hizo, y por qué:
+
+- Crear las variantes de **todos** los pipelines del título (~88.000):
+  upstream lo descartó (`listed()`), y serían horas de compilación para
+  variantes que casi nunca se piden. Solo las de los conservados.
+- Crearlas después de la retención, a baja prioridad: arriba.
+- Reservar a las variantes una parte fija del presupuesto: lo dibujado
+  antes es un hecho y las variantes una apuesta; toman solo lo que la
+  lista deja.
+- Guardar el tamaño real de cada variante para el arranque siguiente:
+  haría falta otro archivo; el límite por blobs reales al crearlas ya
+  acota la memoria.
+- Aplicar a las creaciones que llegan lo que diga la lista **propia** sin
+  semilla: cambiaría el comportamiento con el archivo ausente, y el
+  encargo era que la ausencia fuera «apagado».
+- Copiar la semilla a las listas propias: arriba.
+- Meter en la semilla la lista de creaciones o los shaders, que harían que
+  una instalación nueva compilara todo antes del menú: llevan bytes del
+  título.
+- Generar o incluir una semilla con las listas del usuario: es su decisión.
+- Cambiar el valor de `LARP_PIPELINE_QUAD_WAIT`: sigue en esperar.
+- Dejar de recalcular el hash del DXIL en cada recreación: 0,4 ms.
+- `crates/larp-shader/src`: no se tocó; nadie retraduce por esta fase.
+
+Sin comprobar:
+
+- Todo con el título: cuánto dura el primer arranque, cuántas de las
+  variantes creadas se piden, si los 24 compilados eran variantes, la
+  memoria real que retienen.
+- Variantes de un programa de píxel real hechas por adelantado (la prueba
+  usa pipelines sin etapa de píxel). Riesgo que se asume y cómo salir: son
+  compilaciones de pipelines que el driver nunca había visto en esta
+  instalación; si alguna colgara o rompiera el compilador del driver en el
+  menú, `LARP_PIPELINE_VARIANTS_AHEAD=0`.
+- La memoria de las traducciones de las variantes (una por programa de
+  píxel de los pipelines conservados).
+- Una semilla hecha en otra tarjeta o con otro driver: las claves no
+  dependen de eso por construcción (`key_of` solo ve hashes del título y
+  estado), pero no se probó entre dos PCs.
+- La semilla con el título real en una instalación nueva: la prueba lo
+  hace con 12 pipelines de juguete.
+- Wine/vkd3d-proton: solo se ejecutó en Windows.

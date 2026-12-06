@@ -2077,14 +2077,15 @@ fn listed() {
                 "pipelines: of the {} kept for the draws of earlier runs, {} have no quad mask variant in the lists \
                  (the others are variants themselves, or have theirs listed): those variants are made now too, {} \
                  queued (the rest are of pipelines the title has not created yet), {} of them to be kept ({} MB by \
-                 their pipelines' blobs, within the {} MB the list leaves) and the rest for their blobs alone \
-                 (LARP_PIPELINE_VARIANTS_AHEAD; `blob` keeps none, 0 makes none)",
+                 their pipelines' blobs; the list leaves {} MB) and the rest for their blobs alone \
+                 (LARP_PIPELINE_VARIANTS_AHEAD{}; `blob` keeps none, 0 makes none)",
                 wanted.len(),
                 variants_most,
                 ahead,
                 kept_variants.len(),
                 variants_bytes >> 20,
-                room >> 20,
+                (for_list - wanted_bytes - seeded_bytes) >> 20,
+                if mode == VARIANTS_BLOB { "=blob" } else { "" },
             );
         }
         if keep_budget() != 0 {
