@@ -69,6 +69,13 @@ Prohibido:
   `cargo test -p larp-shader --test llvm_oracle -- --ignored`.
   Las diferencias aceptadas están en
   `crates/larp-shader/tests/llvm_oracle/known.txt`.
+- El DXIL que escribimos, por el conversor que lo lee en Linux bajo Proton
+  (necesita `dxil-spirv`, que no está empaquetado: se construye fuera del
+  repo en el commit de `DXIL_SPIRV_COMMIT` del workflow, y se le da su
+  ruta; además `llvm-mc` y `llvm-objcopy`):
+  `LARP_DXIL_SPIRV=/ruta/dxil-spirv cargo test -p larp-shader --test dxil_spirv -- --ignored`.
+  Lo que falla y se acepta está en
+  `crates/larp-shader/tests/dxil_spirv/known.txt`.
 - Tocar cualquier archivo de `crates/larp-shader/src` cambia la clave de la
   caché de traducciones (`larp_shader::sources`): todos los usuarios
   recompilan sus shaders en el siguiente arranque. Las pruebas van en

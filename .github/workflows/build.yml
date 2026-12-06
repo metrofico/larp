@@ -9,6 +9,10 @@ name: build
 # The first run (597a40e, every job from nothing): Linux 1 min 8 s; the
 # release build 7 min 29 s and the diagnostics build after it in the same
 # job; the Windows tests 7 min 38 s to compile and 2 s to run.
+#
+# The Linux job also builds the converter that reads our DXIL under Proton
+# (`crates/larp-shader/tests/dxil_spirv.rs`), once: later runs take it from
+# the cache by its commit (`docs/fork.md`, Fase 3, has the times).
 
 on:
   push:
@@ -30,6 +34,8 @@ jobs:
   portable:
     name: Tests without a GPU (Linux)
     runs-on: ubuntu-24.04
+    env:
+      DXIL_SPIRV_COMMIT: 7ce4a2d2aae92fd4a078c10a59178bafa0668af0
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain of rust-toolchain.toml
@@ -39,6 +45,30 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y llvm
       - run: cargo test -p larp-shader -p larp-formats -p larp-core
       - run: cargo test -p larp-shader --test llvm_oracle -- --ignored
+      # The converter vkd3d-proton reads our DXIL with (its submodule), at
+      # the commit vkd3d-proton v3.2 pins: built once, then kept by commit.
+      - name: dxil-spirv, kept from an earlier run
+        id: converter
+        uses: actions/cache@v5
+        with:
+          path: ~/dxil-spirv
+          key: dxil-spirv-${{ runner.os }}-${{ env.DXIL_SPIRV_COMMIT }}
+      - name: dxil-spirv, built
+        if: steps.converter.outputs.cache-hit != 'true'
+        run: |
+          git init -q "$RUNNER_TEMP/dxil-spirv" && cd "$RUNNER_TEMP/dxil-spirv"
+          git fetch -q --depth 1 https://github.com/HansKristian-Work/dxil-spirv "$DXIL_SPIRV_COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update -q --init --recursive --depth 1
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target dxil-spirv -j "$(nproc)"
+          mkdir -p ~/dxil-spirv
+          cp -P build/dxil-spirv build/libdxil-spirv-c-shared.so* ~/dxil-spirv
+      - name: Our DXIL through dxil-spirv
+        run: cargo test -p larp-shader --test dxil_spirv -- --ignored --nocapture
+        env:
+          LARP_DXIL_SPIRV: /home/runner/dxil-spirv/dxil-spirv
+          LD_LIBRARY_PATH: /home/runner/dxil-spirv
 
   windows:
     name: Windows build (${{ matrix.kind }})

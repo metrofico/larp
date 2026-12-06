@@ -1,0 +1,15 @@
+# What fails today of the translations `dxil_spirv.rs` converts, one line
+# per failure as the test says it. Lines starting with `#` are notes.
+
+# Not the converter: an assertion of the translator, which a build with
+# assertions stops at (`cross_lane`, `emit/lower.rs`) and a release build
+# does not (there both translate, and convert). A compute program whose
+# only reading of other lanes is `v_permlane16` / `v_permlanex16` is not
+# taken for one that needs the console's lanes (`console_lanes` asks for
+# "permute" in the name, which `ds_bpermute` has and these have not), so
+# it gets no wave size and no relabelled threads, though the pick is by
+# console lane. Whether a title program is of that kind is not known here;
+# left as it is, since the fix changes what such a program translates to
+# and cannot be run without the title (`docs/fork.md`, Fase 3).
+VOP3 0x377 v_permlane16_b32: the translator panics
+VOP3 0x378 v_permlanex16_b32: the translator panics

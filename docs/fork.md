@@ -337,3 +337,201 @@ Sin comprobar:
   tardan sus shaders leyendo un búfer así.
 - Las pruebas nuevas no usan dispositivo: no ejercitan `shadow.rs` ni
   `copyback.rs` (copias y devolución), que siguen sin prueba propia.
+
+## Fase 3: el DXIL que escribimos, por el conversor que lo lee en Linux
+
+En Windows quien lee los contenedores DXIL de la capa es D3D12. En Linux
+los lee `dxil-spirv`, que los convierte a SPIR-V para Vulkan (abajo, «Qué
+camino hay hoy»). Un módulo que D3D12 acepta y ese conversor rechaza, o
+convierte a SPIR-V que no es válido, es un pipeline que falla solo en
+Linux, y hasta ahora nada en el repo lo miraba. Esta fase añade esa
+comprobación a GitHub, sin el título. **No cambia nada de `crates/`
+fuera de `crates/larp-shader/tests/`**: ningún usuario retraduce shaders
+por ella.
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| Prueba `crates/larp-shader/tests/dxil_spirv.rs` (`translations_convert_to_valid_spirv`): traduce programas de consola hechos en la propia prueba y pasa cada traducción por la línea de comandos de `dxil-spirv` con `--validate`, dos veces (búferes como storage buffers y como texel buffers). Falla si aparece un fallo que no está en `tests/dxil_spirv/known.txt`, si una línea de ese archivo deja de fallar, o si traducen menos programas de un opcode que hoy (694) | ninguno: es una prueba. `LARP_DXIL_SPIRV` es la ruta del ejecutable para la prueba (si falta, `dxil-spirv` del PATH); la capa no la lee | Local y en GitHub (job `portable`, abajo los tiempos). Que puede fallar se comprobó rompiéndola aquí: un contenedor truncado da `Failed to parse blob` y la prueba falla nombrando el programa; sin las líneas de `known.txt` falla; con un conversor inexistente lo dice y falla | — |
+| Job `portable` de `.github/workflows/build.yml`: construye `dxil-spirv` en el commit `7ce4a2d2` (el que fija vkd3d-proton v3.2 como submódulo) y lo guarda con `actions/cache` por ese commit; las ejecuciones siguientes lo restauran | ninguno | Tiempos del job en GitHub: abajo | — |
+
+### Qué recorre y qué no
+
+No hay archivos del juego, así que el corpus se hace en la prueba. Son
+**745 traducciones** (1490 conversiones, cada una validada):
+
+- 694 programas de cómputo de una instrucción: un programa por cada valor
+  de opcode de las codificaciones aritméticas (VOP1, VOP2, VOP3, VOP3P,
+  VOPC, SOP1, SOP2, SOPC, SOPK; 2235 candidatos), con el marco de
+  `emit/buffer_tests.rs`; entran los que el traductor acepta.
+- 35 traducciones de 30 programas escritos en ensamblador
+  (`tests/dxil_spirv/programs.rs`, ensamblados con `llvm-mc`, la
+  herramienta que ya fija `CLAUDE.md`): ramas y bucles de la onda y por
+  carril, búferes crudos, estructurados y con formato, atómicos (también
+  comparar e intercambiar), memoria del título por dirección (el camino de
+  `tests/page_boundaries`), constantes de tabla y de descriptor raíz,
+  memoria de grupo entre barreras, imágenes (muestrear, gather, leer,
+  medir, escribir, atómicos), vistas y muestreadores tomados de los
+  heaps, operaciones entre carriles en ondas de 32 y de 64 (estas,
+  traducidas para un host de ondas de 64 y de 32), dos programas de
+  vértices y tres de píxeles (interpolación, derivadas, descarte, cara,
+  posición, profundidad), cada uno de píxeles también en su variante de
+  máscara de quad.
+- 16 shaders que el traductor escribe sin programa de consola detrás: el
+  de geometría de las listas de rectángulos (`rect_list_gs`) para cada
+  programa de vértices con cada uno de píxeles y sin ninguno, y el de
+  píxeles de la máscara de quad (`quad_mask_ps`).
+
+Las vinculaciones se le dicen al conversor como las declara `larp-gpu`
+en su firma raíz (`pipeline/host.rs`): los datos de usuario como
+constantes raíz, las vistas raíz como descriptores raíz, lo demás por los
+heaps (`--bindless`). Las dos formas de búfer son las dos que elige
+vkd3d-proton según la alineación de storage buffers del dispositivo
+(`libs/vkd3d/state.c`, `vkd3d_bindless_state_get_bindless_flags`).
+
+Lo pequeño que es, dicho sin adornos: upstream midió 102.687 pipelines
+cargados de la caché del título (fase 1), con programas reales; aquí hay
+745 programas de juguete, el mayor de unas decenas de instrucciones. Medido sobre el corpus con `--dump-module`:
+aparecen 41 funciones `dx.op` distintas. Nombradas en los fuentes del
+emisor y **no alcanzadas** por ningún programa: las cuatro de mesh shader
+(`setMeshOutputCounts`, `emitIndices`, `storeVertexOutput`,
+`storePrimitiveOutput`), las cuatro de ray query (solo se emiten al
+sustituir por hash programas concretos del título, `emit/sites.rs`),
+`isHelperLane`, `makeDouble`/`splitDouble`, `primitiveID`,
+`waveActiveBit`, `waveActiveOp`, `waveAllTrue`, `waveAnyTrue`. Tampoco hay
+ningún programa de mesh ni de las etapas fusionadas: su forma (salidas por
+memoria de grupo, SGPR de sistema) solo se conoce por los programas del
+título, y uno inventado probaría mi suposición, no el traductor.
+
+Lo que **no** garantiza, aunque pase:
+
+- Que los shaders del título conviertan: solo los de este corpus.
+- Que el SPIR-V haga lo mismo que el DXIL: nada se ejecuta. Es válido
+  según el SPIRV-Tools que el conversor trae fijado (Vulkan 1.3, con las
+  dos reglas que su propia línea de comandos tolera, VUID 08721 y 08722;
+  ninguna conversión del corpus las dispara).
+- Que vkd3d-proton lo convierta igual: las opciones son las de la línea de
+  comandos del conversor, elegidas para parecerse (heaps, demote, producto
+  de 8 bits, las dos formas de búfer), no las ~50 que
+  `libs/vkd3d-shader/dxil.c` fija por dispositivo y por pipeline.
+- Que el driver de Vulkan lo compile, ni nada de rendimiento.
+
+### Qué encontró
+
+- **Del conversor: nada.** Las 1490 conversiones pasan; `known.txt` no
+  tiene ninguna entrada del conversor.
+- **Del traductor, un defecto, sin arreglar.** Un programa de cómputo cuya
+  única lectura de otros carriles es `v_permlane16_b32` o
+  `v_permlanex16_b32` salta un `debug_assert!` de `cross_lane`
+  (`emit/lower.rs`). La causa: la detección `console_lanes` busca
+  «permute» en el nombre, que `ds_bpermute` tiene y `v_permlane*` no, así
+  que el programa se traduce sin tamaño de onda declarado y sin renumerar
+  hilos, aunque la instrucción elige por carril de consola (el comentario
+  unas líneas más abajo sí cuenta `v_permlane16` entre ese código). Un
+  build release no tiene la aserción: ahí los dos programas traducen y
+  convierten (la prueba lo admite en release). El arreglo sería una
+  condición más en esa detección (`|| n.starts_with("v_permlane")`).
+  **No se hizo**: cambia lo que se traduce para esos programas y obliga a
+  todos los usuarios a retraducir, y sin el título no se puede ejecutar
+  ni saber si algún programa suyo es de esa clase (con otra instrucción
+  entre carriles en el mismo programa la detección ya acierta). Son las
+  dos líneas de `known.txt`. Para decidirlo con el juego hay que saber
+  si algún programa suyo usa `v_permlane*` sin otra instrucción entre
+  carriles; ninguna línea del log lo dice hoy.
+
+### Por qué la línea de comandos y no la API en C
+
+El conversor ofrece las dos. Se usa el ejecutable: la prueba no enlaza
+C++ ni necesita un `build.rs`, el ejecutable ya trae `--validate` con el
+SPIRV-Tools del commit fijado (el paquete `spirv-tools` de Ubuntu 24.04
+es anterior al SPIR-V que emite), y un fallo se reproduce a mano con el
+mismo comando. Lo que se pierde: fijar las opciones exactas de
+vkd3d-proton, que solo la API permite. Buscado antes de escribir nada:
+`emit/validator.rs` valida con `dxil.dll` solo en Windows y no se
+duplica; no existe crate de Rust que convierta DXIL a SPIR-V (naga y
+spirv-cross van en otros sentidos); el paquete de Ubuntu no trae
+`dxil-spirv`. El código de terceros no entra en el repo: GitHub lo
+descarga en el commit fijado.
+
+### Tiempos del job `portable`
+
+Se anotan aquí tras la primera ejecución con la caché vacía y la
+siguiente con ella llena.
+
+### Qué camino hay hoy, y por qué no hay backend de Vulkan
+
+Preguntado por el usuario; respondido con lo que está en los repos.
+
+- **Windows.** `larp.exe` crea un dispositivo D3D12 (`D3D12CreateDevice`,
+  `crates/larp-gpu/src/host.rs`) y le da el DXIL que escribe
+  `larp_shader::emit::translate`. No hay capa intermedia.
+- **Linux.** No hay build nativo. La rama `linux-test` de upstream
+  (`docs/linux.md`, no está en `main` ni en este fork) lo describe:
+  «`larp.exe` compiles on Linux as a Windows `x86_64-pc-windows-msvc`
+  binary via `cargo-xwin`, then runs through `umu-launcher` and Steam
+  Proton (`vkd3d-proton`)». Es decir, el mismo ejecutable y el mismo
+  DXIL; vkd3d-proton implementa D3D12 sobre Vulkan («aims to implement
+  the full Direct3D 12 API on top of Vulkan», su README) y convierte cada
+  shader con `dxil-spirv`, su submódulo `subprojects/dxil-spirv`
+  (`libs/vkd3d-shader/dxil.c`: `dxil_spv_parse_dxil_blob`,
+  `dxil_spv_create_converter`, `dxil_spv_converter_run`). En `main` ya
+  hay rastro de ese camino: la capa detecta Wine (`wine_get_version`,
+  `host.rs`) y cambia tres valores por defecto (`LARP_WORKER_STACK_MB`,
+  `LARP_GUARD_HOT`, `LARP_WINE_NO_SPARSE` en
+  `docs/environment-variables.md`).
+- **Por qué no un backend de Vulkan propio.** `crates/larp-gpu` son unas
+  115.000 líneas en 124 archivos, 67 de los cuales usan tipos de D3D12
+  directamente; no hay una capa de abstracción que cambiar. El título
+  habla D3D12.X y la capa lo lleva a D3D12, casi objeto por objeto; un
+  backend de Vulkan sería reescribir aquí lo que vkd3d-proton ya hace, sin
+  poder ejecutar el título para comprobarlo (regla 1 de `CLAUDE.md`).
+- **Por qué no un segundo emisor (SPIR-V).** El traductor no tiene una
+  representación neutra: `emit/lower.rs` (14.756 líneas) escribe DXIL
+  directamente. Un segundo emisor duplica lo que hay que verificar contra
+  un título que aquí no corre, y bajo vkd3d-proton no serviría: la
+  aplicación entrega DXIL por la API de D3D12. Solo tendría sentido junto
+  con el backend de arriba.
+- No se afirma nada de rendimiento de un camino frente al otro: no se
+  midió.
+
+### Ejecutar en lavapipe lo que hoy solo corre en WARP
+
+Evaluado, no hecho. Las pruebas que ejecutan shaders (`larp-gpu`) solo
+enlazan en Windows y usan WARP en GitHub. Lo que existe para correrlas
+sobre Vulkan por software sin escribir un ejecutor: compilar las pruebas
+para `x86_64-pc-windows-msvc` con `cargo-xwin` (como hace `linux-test`),
+y ejecutarlas con Wine + los DLL de vkd3d-proton + lavapipe (Mesa). El
+build nativo de vkd3d-proton no sirve para esto: su README dice que «is
+not intended to be compatible with upstream Wine» y que es «mostly
+relevant for development purposes» (sus propias pruebas en `tests/`).
+Lo que costaría: un job nuevo con Wine, Mesa y un release de vkd3d-proton,
+más una compilación de las pruebas de `larp-gpu` como la de Windows (unos
+7 minutos). Sin comprobar, y es lo que decide si vale la pena: que
+lavapipe cumpla lo que vkd3d-proton exige (su README: Vulkan 1.3,
+1.000.000 de descriptores UpdateAfterBind, `VK_EXT_robustness2`,
+`VK_KHR_push_descriptor`) y lo que las pruebas usan (operaciones de onda
+con tamaño declarado). Aquí no hay Wine ni Mesa instalados y cada intento
+en GitHub cuesta una ejecución entera, así que no es «barato y honesto»
+en esta fase.
+
+No se hizo, y por qué:
+
+- Arreglar `console_lanes` para `v_permlane*`: arriba.
+- Parchear o configurar el conversor: no hizo falta, no falló.
+- Programas de mesh, de etapas fusionadas y de ray query en el corpus:
+  arriba; sin el título no hay de dónde sacar su forma.
+- Usar la API en C para replicar las opciones de vkd3d-proton: enlazar
+  C++ en la prueba y seguir a mano una lista de ~50 opciones que cambia
+  con cada versión; la línea de comandos cubre las que cambian el SPIR-V
+  de forma gruesa.
+- Ejecución en lavapipe: arriba.
+- Backend de Vulkan o emisor de SPIR-V: arriba.
+
+Sin comprobar:
+
+- Todo lo que depende del título: que sus programas conviertan, y si
+  alguno es de la clase `v_permlane*`.
+- Que el commit fijado sea el del Proton que use el usuario: es el que
+  fija vkd3d-proton `master` (etiqueta `v3.2`) a 6 de diciembre de 2026;
+  Proton Experimental puede llevar otro. Cambiar de commit es cambiar
+  `DXIL_SPIRV_COMMIT` en el workflow.
+- El comportamiento de cualquier driver de Vulkan con ese SPIR-V.
