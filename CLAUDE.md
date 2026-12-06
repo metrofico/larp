@@ -1,0 +1,44 @@
+# Reglas de trabajo en este fork
+
+## 1. No reinventar la rueda
+
+Antes de construir una pieza, buscar si ya existe una que se pueda enchufar
+(SDK, herramienta, crate, proyecto de referencia). Solo se escribe algo propio
+cuando no existe, no se puede integrar por licencia o técnica, o se midió que
+no sirve. La propuesta debe decir qué se buscó y por qué no alcanza.
+
+Ya comprobado:
+
+- Ensamblar y desensamblar shaders de consola (GFX10 / RDNA2):
+  `llvm-mc -triple=amdgcn -mcpu=gfx1030 -show-encoding` y
+  `llvm-objdump -d --mcpu=gfx1030`. No escribir un ensamblador propio.
+- Escalado y generación de frames: DLSS, FSR y Streamline se integran como
+  están (`crates/larp-gpu/src/dlss.rs`, `fsr.rs`, `slfg.rs`).
+- Perfilado: Tracy (`crates/larp-tracy`), con el feature `tracy`.
+
+## 2. Lo que no se mide no se mejora
+
+Ningún cambio de rendimiento o de imagen se da por bueno sin medición antes y
+después, con la misma escena y la misma máquina. Cada optimización:
+
+- entra con un interruptor `LARP_*` para comparar A/B sin recompilar, como en
+  `crates/larp-gpu/src/perf_flags.rs`;
+- declara qué métrica mueve y cuánto se espera;
+- deja el número medido en el mensaje del commit o en el comentario del código,
+  como ya hace el resto del proyecto.
+
+Medición que ya existe: percentiles de tiempo entre presents en el log
+(`crates/larp-gpu/src/host.rs`, `intervals_line`), zonas de Tracy, y el aviso
+de bloqueos (`crates/larp-gpu/src/stall.rs`).
+
+No afirmar nada de memoria sobre drivers, extensiones o SDKs: citar el código
+del repo o una fuente primaria, y decir qué quedó sin comprobar.
+
+## Qué se puede ejecutar dónde
+
+- En Linux compilan y pasan las pruebas de los crates puros:
+  `cargo test -p larp-shader -p larp-formats -p larp-core`.
+- `larp-gpu`, `larp-hle` y `apps/larp` solo compilan en Windows. Las pruebas
+  que ejecutan shaders en la GPU o en WARP son solo de Windows.
+- Ejecutar el título requiere archivos del juego, que no están en el repo ni
+  deben estarlo (`.larp-root`).
