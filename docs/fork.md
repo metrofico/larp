@@ -1429,7 +1429,11 @@ correr), commit `da1c4d5`:
 
 En GitHub (adaptador por software): la prueba nueva pasó también
 (ejecución 47697623564). Esa ejecución quedó en rojo por la prueba de la
-fase 6 de arriba, que ya fallaba antes; corregida en el commit siguiente.
+fase 6 de arriba, que ya fallaba antes; corregida en `b3deaee`, cuya
+ejecución (47698617800) está en verde en los cuatro jobs. En el PC del
+usuario, con `b3deaee`: la prueba de la fase 6 y la nueva, `ok` las dos
+(la de la fase 6 sigue contando ahí las compilaciones: los blobs están en
+disco), y `cargo build --release -p larp` bien, 67 s.
 
 ### Qué verá el usuario al actualizar
 
