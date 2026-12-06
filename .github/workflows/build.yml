@@ -126,7 +126,9 @@ jobs:
           a_burst_of_unread_uploads_is_drained_the_same_by_one_reader_and_by_several
       # In a process of its own: it names the process's pipeline cache
       # folder. `LARP_SHADER_REPLACE`: its shader is the translation's own.
+      # Run also when the step above failed: each says what it found.
       - name: Tests on the layer's host device (kept pipelines)
+        if: ${{ !cancelled() }}
         timeout-minutes: 15
         env:
           LARP_SHADER_REPLACE: 0

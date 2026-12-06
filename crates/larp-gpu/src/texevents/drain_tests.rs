@@ -91,10 +91,15 @@ fn a_burst_of_unread_uploads_is_drained_the_same_by_one_reader_and_by_several() 
     assert!(textures.last().unwrap().0.size > SHARED_MOST);
     let read = |n: usize| DRAIN_READS[n].load(Relaxed);
 
-    // As before: the drain's thread reads every one.
-    let before = [read(0), read(1), read(5)];
-    drained_burst(&textures, 1);
-    assert_eq!([read(0), read(1), read(5)], [before[0] + 1, before[1] + 48, before[2]]);
+    // As before: the drain's thread reads every one. (Twice: the first
+    // burst also makes the upload memory and the textures' heaps, and the
+    // lines' times are set side by side.)
+    for _ in 0..2 {
+        let before = [read(0), read(1), read(5)];
+        drained_burst(&textures, 1);
+        assert_eq!([read(0), read(1), read(5)], [before[0] + 1, before[1] + 48, before[2]]);
+        drain_line();
+    }
 
     // With the drain readers: the same uploads, some of them read by the
     // readers (which of them depends on when each thread wakes: a burst
