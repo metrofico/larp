@@ -1937,6 +1937,16 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Whether the device opens heaps over memory the process holds
+        // (`ID3D12Device3::OpenExistingHeapFromAddress`). Nothing uses it:
+        // said for the log to tell whether title memory could back buffers
+        // on this card (docs/fork.md, "Fase 2").
+        let mut existing = D3D12_FEATURE_DATA_EXISTING_HEAPS::default();
+        let supported = device
+            .CheckFeatureSupport(D3D12_FEATURE_EXISTING_HEAPS, (&raw mut existing).cast(), size_of_val(&existing) as u32)
+            .is_ok()
+            && existing.Supported.as_bool();
+        tracing::info!(supported, "host device: heaps over existing memory");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

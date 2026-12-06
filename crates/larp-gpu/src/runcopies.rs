@@ -55,6 +55,12 @@ pub(crate) enum Of {
     /// microseconds, bytes.
     CopyUs,
     CopyBytes,
+    /// Of those bytes, the refreshes of copies that mirror title memory, by
+    /// where the copy is (`crate::shadow`): in the PC's memory, the PC's
+    /// side of a copy in the card's memory, mapped in the card's memory.
+    RefreshPcBytes,
+    RefreshCardBytes,
+    RefreshMappedBytes,
     /// Bytes sent up to copies in the card's memory, and fetched from them.
     CardUpBytes,
     CardFetchedBytes,
@@ -122,7 +128,7 @@ pub(crate) fn calls(kind: Vm) -> u64 {
 
 /// The run's lines for `frames` presented frames: `sum` and `calls` as
 /// [`taken`] gives them, every figure divided by the frames.
-fn lines(frames: u64, sum: &[u64; SUMS], calls: &[[u64; 2]; KINDS]) -> [String; 6] {
+fn lines(frames: u64, sum: &[u64; SUMS], calls: &[[u64; 2]; KINDS]) -> [String; 7] {
     let shown = frames;
     let frames = frames.max(1) as f64;
     let per = |of: Of| sum[of as usize] as f64 / frames;
@@ -188,6 +194,14 @@ fn lines(frames: u64, sum: &[u64; SUMS], calls: &[[u64; 2]; KINDS]) -> [String; 
             ms(Of::BackUs),
         ),
         format!(
+            "  of the copies, refreshes of copies that mirror title memory: {:.3} MB into copies in the PC's memory, \
+             {:.3} MB into the PC's side of copies in the card's memory, {:.3} MB into copies mapped in the card's \
+             memory",
+            mb(Of::RefreshPcBytes),
+            mb(Of::RefreshCardBytes),
+            mb(Of::RefreshMappedBytes),
+        ),
+        format!(
             "  submissions: preparing {:.3} ms, waiting for the card {:.3} ms",
             ms(Of::PreparingUs),
             ms(Of::CardWaitUs),
@@ -248,6 +262,9 @@ mod tests {
         sum[Of::ChangeWaitUs as usize] = 3_000 * frames;
         sum[Of::CopyBytes as usize] = 63_400_000 * frames;
         sum[Of::CopyUs as usize] = 45_500 * frames;
+        sum[Of::RefreshPcBytes as usize] = 21_250_000 * frames;
+        sum[Of::RefreshCardBytes as usize] = 12_000_000 * frames;
+        sum[Of::RefreshMappedBytes as usize] = 9_500_000 * frames;
         sum[Of::CardUpBytes as usize] = 12_000_000 * frames;
         sum[Of::CardFetchedBytes as usize] = 1_500_000 * frames;
         sum[Of::SnapshotBytes as usize] = 8_000_000 * frames;
@@ -262,7 +279,7 @@ mod tests {
             said,
             [
                 "title memory's copies over the run, per frame (1000 frames): calls into the system 5870.0 taking \
-                 114.141 ms: write-watch askings 2644.0 (105.760 ms; 4.00 refused) about 500.0 MB",
+                 114.150 ms: write-watch askings 2644.0 (105.760 ms; 4.00 refused) about 500.0 MB",
                 "  protection changes 2000.0 (3.000 ms), queries 16.0 (0.010 ms), reads through the kernel 100.0 \
                  (0.250 ms), writes through it 10.0 (0.030 ms), the runtime's changes of views 1100.0 (5.100 ms)",
                 "  title memory read 6.400 MB through the kernel and 57.000 MB in place; guardings of view memory \
@@ -273,6 +290,9 @@ mod tests {
                 "  copies 63.400 MB in 45.500 ms; sent up to copies in the card's memory 12.000 MB, fetched from them \
                  1.500 MB; ranges shaders write: snapshots 8.000 MB in 1.750 ms, compared 8.000 MB, put back 2.500 \
                  MB in 6.250 ms",
+                "  of the copies, refreshes of copies that mirror title memory: 21.250 MB into copies in the PC's \
+                 memory, 12.000 MB into the PC's side of copies in the card's memory, 9.500 MB into copies mapped in \
+                 the card's memory",
                 "  submissions: preparing 60.000 ms, waiting for the card 11.000 ms",
             ]
         );

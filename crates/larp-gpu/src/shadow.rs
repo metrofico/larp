@@ -2873,6 +2873,14 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        let of = if self.card.is_some() {
+            crate::runcopies::Of::RefreshCardBytes
+        } else if self.mapped {
+            crate::runcopies::Of::RefreshMappedBytes
+        } else {
+            crate::runcopies::Of::RefreshPcBytes
+        };
+        crate::runcopies::add(of, (to - from) as u64);
         to - from
     }
 
