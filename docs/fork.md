@@ -454,8 +454,16 @@ descarga en el commit fijado.
 
 ### Tiempos del job `portable`
 
-Se anotan aquí tras la primera ejecución con la caché vacía y la
-siguiente con ella llena.
+- Antes de esta fase: 1 min 8 s con todo por construir (cabecera del
+  workflow); con la caché de Rust llena, menos.
+- Caché del conversor vacía (ejecución 47659186882, commit `49ac738`):
+  2 min 19 s el job entero, de los cuales 1 min 36 s son descargar y
+  construir `dxil-spirv` y 4 s compilar y ejecutar la prueba (las 1490
+  conversiones). Pasa también en ese caso, como se pedía.
+- Caché llena: la ejecución del commit que anota esto, lanzada a mano
+  (`workflow_dispatch`, porque un push solo de texto no lanza nada); su
+  número y su tiempo están en el informe de entrega de la fase, no aquí,
+  para no necesitar otro commit que lo diga.
 
 ### Qué camino hay hoy, y por qué no hay backend de Vulkan
 
