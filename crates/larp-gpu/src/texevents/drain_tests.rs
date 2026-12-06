@@ -73,6 +73,7 @@ fn a_burst_of_unread_uploads_is_drained_the_same_by_one_reader_and_by_several() 
     const BC3: u32 = 77;
     // (On a machine without a GPU: the software adapter of `LARP_WARP_DLL`.)
     let _ = crate::host::test_adapter();
+    larp_core::logging::init();
     crate::host::host().expect("the layer's host device");
     // More than a frame's worth for one thread: 48 textures with their
     // levels, one of them over what a drain shares with its readers.
@@ -106,6 +107,7 @@ fn a_burst_of_unread_uploads_is_drained_the_same_by_one_reader_and_by_several() 
         }
     }
     assert!(read(5) > before, "the drain readers read none of 50 bursts");
+    drain_line();
     assert_eq!(parse_drain_readers(Some("1"), 32), 1);
     assert_eq!(parse_drain_readers(Some("64"), 32), 8);
     assert_eq!(parse_drain_readers(Some("0"), 32), 1);

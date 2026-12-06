@@ -124,9 +124,12 @@ jobs:
           wait32_mask_on_guest_queues
           page_boundary_shader_cache_replays_dispatch
           a_burst_of_unread_uploads_is_drained_the_same_by_one_reader_and_by_several
-      # In a process of its own: it names the process's pipeline cache folder.
+      # In a process of its own: it names the process's pipeline cache
+      # folder. `LARP_SHADER_REPLACE`: its shader is the translation's own.
       - name: Tests on the layer's host device (kept pipelines)
         timeout-minutes: 15
+        env:
+          LARP_SHADER_REPLACE: 0
         run: >
           cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
           pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_not_waited_for

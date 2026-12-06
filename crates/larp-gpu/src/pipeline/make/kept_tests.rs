@@ -101,8 +101,15 @@ fn pending(bias: i32) -> Arc<Pending> {
 /// Waits for the workers to have brought every one of `all` to `there`.
 fn settled(all: &[Arc<Pending>], there: impl Fn(&Pending) -> bool, what: &str) {
     let until = Instant::now() + Duration::from_secs(120);
-    while !all.iter().all(|p| there(p)) {
-        assert!(Instant::now() < until, "the workers did not leave every pipeline {what}");
+    while let Some(p) = all.iter().find(|p| !there(p)) {
+        assert!(
+            Instant::now() < until,
+            "the workers did not leave every pipeline {what}: one is {} (0 not queued, 1 queued, 2 asked for, 3 being \
+             made), made and released {}, kept {:?}",
+            p.queue_state.load(Ordering::Relaxed),
+            p.warmed.load(Ordering::Relaxed),
+            p.made.get().map(Option::is_some),
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -159,7 +166,10 @@ fn pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_n
     const BURST: i32 = 32;
     // (On a machine without a GPU: the software adapter of `LARP_WARP_DLL`.)
     let _ = crate::host::test_adapter();
+    larp_core::logging::init();
     crate::host::host().expect("the layer's host device");
+    // (The translation asks for its replacements: none with `LARP_SHADER_REPLACE=0`.)
+    crate::shader_replace::open().expect("the shader replacements' folder, or LARP_SHADER_REPLACE=0");
     let dir = std::env::temp_dir().join(format!("larp-kept-pipelines-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     blobs::use_pipeline_cache(dir.clone());
@@ -228,6 +238,7 @@ fn pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_n
     assert!(third.iter().all(|p| wanted.contains(p.key())));
     assert!(created::drawn_within(&listed, 0).0.is_empty());
 
+    say_asks();
     blobs::end();
     let _ = std::fs::remove_dir_all(&dir);
 }
