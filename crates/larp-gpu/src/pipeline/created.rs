@@ -25,11 +25,15 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Four files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
-//! run appends what the files lack; creations are told apart by the key a
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`DRAWN_FILE`]: the graphics pipelines draws asked for, the last run's
+//! first ([`note_drawn`]), which the next start makes and keeps
+//! (`make::listed`). A
+//! run appends what the first three lack and writes the fourth whole;
+//! creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
 //! aside ([`note`]); the files are read and written by whoever saves
@@ -60,6 +64,12 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// The graphics pipelines draws asked for, a line each: the key and the
+/// bytes of its blob. The run that wrote it last has its own first, in the
+/// order its draws first asked; then those of the runs before, as they
+/// were. [`DRAWN_MOST`] lines at most.
+const DRAWN_FILE: &str = "drawn-pipelines.txt";
+const DRAWN_MOST: usize = 1 << 15;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -154,6 +164,11 @@ struct Noted {
     fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
+    /// The graphics pipelines this run's draws asked for, in the order of
+    /// their first ask, each with its blob's bytes; and whether the file
+    /// lacks some of them.
+    drawn: Vec<(String, u64)>,
+    drawn_unsaved: bool,
 }
 
 impl Noted {
@@ -195,13 +210,23 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
+/// A draw asked for the graphics pipeline with `key`, made with a blob of
+/// `bytes`: once a pipeline a run (`make::Pending::note_drawn`).
+pub(crate) fn note_drawn(key: &str, bytes: u64) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    noted.drawn.push((key.to_owned(), bytes));
+    noted.drawn_unsaved = true;
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty())
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
+        !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty() || n.drawn_unsaved
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -213,6 +238,8 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    /// [`DRAWN_FILE`] as the runs before left it.
+    drawn: Vec<(String, u64)>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -232,6 +259,7 @@ impl Disk {
             shaders,
             shaders_whole,
             quads: read_quads(dir),
+            drawn: read_drawn(dir),
         })
     }
 }
@@ -305,23 +333,26 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads) = {
+    let (fresh, fresh_shaders, fresh_quads, drawn) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
+            std::mem::take(&mut noted.drawn_unsaved).then(|| noted.drawn.clone()),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
+    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && drawn.is_none() {
         return None;
     }
+    let had_drawn = drawn.is_some();
     let put_back = |new_shaders, new, new_quads: Vec<String>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
+            noted.drawn_unsaved |= had_drawn;
         }
     };
     let disk = match disk {
@@ -372,8 +403,70 @@ fn save_to(
             }
         }
     }
+    if let Some(drawn) = drawn
+        && let Err(e) = write_drawn(dir, &merged_drawn(&drawn, &disk.drawn, DRAWN_MOST))
+    {
+        put_back(Vec::new(), Vec::new(), Vec::new());
+        return Some(Err(e));
+    }
     Some(Ok((count, disk.keys.len())))
 }
+
+/// [`DRAWN_FILE`] as a run leaves it: its own pipelines first (`run`, in the
+/// order its draws first asked), then those of the runs before that it did
+/// not draw with (`earlier`, as they were), `most` lines at most. A
+/// pipeline no run draws with any more so falls behind those that are, and
+/// out of what the next start keeps.
+fn merged_drawn(run: &[(String, u64)], earlier: &[(String, u64)], most: usize) -> Vec<(String, u64)> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    run.iter().chain(earlier).filter(|(key, _)| seen.insert(key.as_str())).take(most).cloned().collect()
+}
+
+/// Writes [`DRAWN_FILE`] whole: under another name, renamed when complete.
+fn write_drawn(dir: &Path, drawn: &[(String, u64)]) -> io::Result<()> {
+    let text: String = drawn.iter().map(|(key, bytes)| format!("{key} {bytes}\n")).collect();
+    let tmp = dir.join(format!("{DRAWN_FILE}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, dir.join(DRAWN_FILE))).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn read_drawn(dir: &Path) -> Vec<(String, u64)> {
+    let listed = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
+    listed
+        .lines()
+        .filter_map(|line| {
+            let (key, bytes) = line.split_once(' ')?;
+            Some((key.to_owned(), bytes.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The graphics pipelines the draws of earlier runs asked for, the last
+/// run's first, each with its blob's bytes.
+pub(crate) fn drawn() -> Vec<(String, u64)> {
+    super::blobs::dir().map_or_else(Vec::new, |dir| read_drawn(dir))
+}
+
+/// Of `drawn` (in its order), the pipelines whose blobs together take
+/// `budget` bytes at most: those a start makes and keeps (`make::listed`).
+/// One that does not fit is passed over for the smaller ones behind it; one
+/// with no bytes known counts as [`DRAWN_UNKNOWN`].
+pub(crate) fn drawn_within(drawn: &[(String, u64)], budget: u64) -> (HashSet<String>, u64) {
+    let mut kept = HashSet::new();
+    let mut sum = 0u64;
+    for (key, bytes) in drawn {
+        let bytes = if *bytes == 0 { DRAWN_UNKNOWN } else { *bytes };
+        if sum + bytes <= budget && kept.insert(key.clone()) {
+            sum += bytes;
+        }
+    }
+    (kept, sum)
+}
+
+/// What a pipeline whose blob's size is not known counts as: the mean of
+/// the blobs of one run (11.7 GB resident for 95,000 kept alive, `make`).
+const DRAWN_UNKNOWN: u64 = 128 << 10;
 
 fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
     match input.read_exact(bytes) {
@@ -623,6 +716,55 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drawn_list_has_the_last_run_first_and_a_start_keeps_what_fits() {
+        let key = |n: u32| format!("{n:032x}");
+        let earlier = [(key(1), 100), (key(2), 200), (key(3), 0)];
+        let run = [(key(3), 300), (key(4), 400), (key(3), 300)];
+        let merged = merged_drawn(&run, &earlier, 3);
+        assert_eq!(merged, [(key(3), 300), (key(4), 400), (key(1), 100)]);
+
+        // The second does not fit; the smaller one behind it does.
+        let (kept, bytes) = drawn_within(&merged, 450);
+        assert_eq!(kept, HashSet::from([key(3), key(1)]));
+        assert_eq!(bytes, 400);
+        assert_eq!(drawn_within(&merged, u64::MAX >> 1).0.len(), 3);
+        // `LARP_PIPELINE_KEEP_MB=0`: none.
+        assert!(drawn_within(&merged, 0).0.is_empty());
+        // A blob of no known size counts as a mean one.
+        assert_eq!(drawn_within(&[(key(5), 0)], DRAWN_UNKNOWN), (HashSet::from([key(5)]), DRAWN_UNKNOWN));
+        assert!(drawn_within(&[(key(5), 0)], DRAWN_UNKNOWN - 1).0.is_empty());
+    }
+
+    #[test]
+    fn a_save_writes_the_runs_drawn_pipelines_ahead_of_the_earlier_runs() {
+        let dir = registration_tests::TestDir::new();
+        assert!(read_drawn(&dir.0).is_empty());
+        write_drawn(&dir.0, &[("b".to_owned(), 2), ("a".to_owned(), 1)]).unwrap();
+        let noted = Mutex::new(Some(Noted::default()));
+        let draw = |key: &str, bytes| {
+            let mut noted = noted.lock().unwrap();
+            let noted = noted.as_mut().unwrap();
+            noted.drawn.push((key.to_owned(), bytes));
+            noted.drawn_unsaved = true;
+        };
+        let mut disk = None;
+        let mut save = || save_to(&dir.0, &mut disk, &noted, append_shaders);
+        let listed = |dir: &Path| read_drawn(dir).into_iter().map(|(key, bytes)| format!("{key} {bytes}")).collect::<Vec<_>>();
+
+        draw("c", 3);
+        draw("a", 5);
+        assert!(matches!(save(), Some(Ok((0, 0)))));
+        assert_eq!(listed(&dir.0), ["c 3", "a 5", "b 2"]);
+        // Nothing drawn with since: nothing to save.
+        assert!(save().is_none());
+        // A later save of the same run writes its whole list, once.
+        draw("d", 4);
+        assert!(matches!(save(), Some(Ok((0, 0)))));
+        assert_eq!(listed(&dir.0), ["c 3", "a 5", "d 4", "b 2"]);
+        std::fs::remove_file(dir.0.join(DRAWN_FILE)).unwrap();
+    }
 
     #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {

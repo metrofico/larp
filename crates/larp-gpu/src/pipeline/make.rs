@@ -23,6 +23,15 @@
 //! one run, the size of the blobs on disk), for the few thousand a
 //! session draws with.
 //!
+//! The graphics pipelines the draws of earlier runs asked for are made at
+//! the start with the others and kept ([`want`], `LARP_PIPELINE_KEEP_MB`):
+//! each first draw of a session otherwise makes its pipeline again from
+//! the blob on the title's thread, a blob's read and the driver's load at
+//! every one, in runs of them wherever the world shows something new.
+//! Which ones is the list's word (`super::created::note_drawn`): the last
+//! run's first, as many as their blobs fit in the budget, so what is kept
+//! with no draw asking is bounded by it and not the whole set.
+//!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
@@ -63,6 +72,14 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// A draw of an earlier run asked for it, and it is within what a start
+    /// keeps ([`want`]): made at the start and kept as one a draw has asked
+    /// for is.
+    wanted: AtomicBool,
+    /// The bytes of the blob it was last made with (0: none, or not known).
+    blob_bytes: AtomicU64,
+    /// It is in the list of those drawn with ([`Pending::note_drawn`]).
+    drawn_noted: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -86,6 +103,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            wanted: AtomicBool::new(false),
+            blob_bytes: AtomicU64::new(0),
+            drawn_noted: AtomicBool::new(false),
         }
     }
 
@@ -105,6 +125,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            wanted: AtomicBool::new(false),
+            blob_bytes: AtomicU64::new(0),
+            drawn_noted: AtomicBool::new(false),
         }
     }
 
@@ -114,7 +137,8 @@ impl Pending {
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
-    /// if a draw has asked for it or if it cannot be made (which is kept
+    /// if a draw has asked for it, if a draw of an earlier run did
+    /// ([`want`]) or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
     /// choice is made under the queue's lock, where a first ask queues it
@@ -151,12 +175,14 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes()
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !self.wanted.load(Ordering::Relaxed);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX || self.wanted.load(Ordering::Relaxed);
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -171,20 +197,33 @@ impl Pending {
             }
             made = host();
         }
+        // (Of the creation this thread just made: `host` above.)
+        let blob_bytes = super::blobs::last_bytes();
         let compute = made.is_some() && self.computes();
+        let mut for_earlier = false;
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
+            for_earlier = !asked && self.wanted.load(Ordering::Relaxed);
+            if !asked && !for_earlier {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
-            asked
+            asked || for_earlier
         };
         if keep {
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+            let kept = match (compute, for_earlier) {
+                (true, _) => &KEPT_COMPUTE,
+                (false, true) => &KEPT_EARLIER[0],
+                (false, false) => &KEPT_FOR_DRAWS,
+            };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if for_earlier && made.is_some() {
+                KEPT_EARLIER[1].fetch_add(blob_bytes, Ordering::Relaxed);
+            }
+            self.blob_bytes.store(blob_bytes, Ordering::Relaxed);
             let _ = self.made.set(made);
+            self.note_drawn();
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -209,6 +248,22 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Lists it for the next start as one a draw asked for
+    /// (`super::created::note_drawn`), once a run: a graphics pipeline that
+    /// is made and asked for. Called where either became true ([`ready`],
+    /// [`Pending::make`]). Nothing is listed where nothing is kept for it
+    /// ([`keep_budget`]).
+    fn note_drawn(&self) {
+        if keep_budget() != 0
+            && !self.computes()
+            && self.asked.load(Ordering::Relaxed) != u64::MAX
+            && matches!(self.made.get(), Some(Some(_)))
+            && !self.drawn_noted.swap(true, Ordering::Relaxed)
+        {
+            super::created::note_drawn(&self.key, self.blob_bytes.load(Ordering::Relaxed));
+        }
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -308,6 +363,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines kept with no draw of this run asking yet, for the
+/// draws of earlier runs ([`want`]), and the bytes of their blobs.
+static KEPT_EARLIER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
@@ -329,14 +387,17 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first && let Some(base) = &p.base {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
     }
+    if first && !p.computes() {
+        FIRST_ASKS[usize::from(p.made.get().is_some())].fetch_add(1, Ordering::Relaxed);
+    }
     if p.made.get().is_none() {
+        let began = Instant::now();
         start(p, REQUESTED);
         if !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
@@ -357,8 +418,97 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_lasting(p, frame);
             }
         }
+        let us = began.elapsed().as_micros() as u64;
+        ASK_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        ASK_WAITS[1].fetch_add(us, Ordering::Relaxed);
+        ASK_WAITS[2].fetch_max(us, Ordering::Relaxed);
+    }
+    if first {
+        p.note_drawn();
     }
     p.made.get()?.as_ref()
+}
+
+/// The first asks for graphics pipelines by this run's draws: those that
+/// found none made (made then, by the asking thread or a worker), and
+/// those that found theirs made (kept from the start, [`want`]).
+static FIRST_ASKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The asks, of draws and dispatches, that found their pipeline not made
+/// and waited or made it ([`ready`]): how many, their microseconds, and the
+/// longest.
+static ASK_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The run's line of what its draws and dispatches found when they asked
+/// for their pipelines, so far: said when the lists are saved and at the
+/// end (`super::blobs`), if it changed. Two runs of the same scene with
+/// `LARP_PIPELINE_KEEP_MB` at 0 and not are compared by it.
+pub(crate) fn say_asks() {
+    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let now = [
+        FIRST_ASKS[0].load(Ordering::Relaxed),
+        FIRST_ASKS[1].load(Ordering::Relaxed),
+        ASK_WAITS[0].load(Ordering::Relaxed),
+    ];
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said == now {
+            return;
+        }
+        *said = now;
+    }
+    tracing::info!(
+        "pipelines asked for by draws and dispatches this run: first asks for graphics pipelines that found theirs \
+         made {} and not made {}; asks that waited for a pipeline or made it {}, {:.1} ms in all, the longest {:.1} ms; \
+         kept from the start for the draws of earlier runs {} ({} MB of blobs, LARP_PIPELINE_KEEP_MB {})",
+        now[1],
+        now[0],
+        now[2],
+        ASK_WAITS[1].load(Ordering::Relaxed) as f64 / 1e3,
+        ASK_WAITS[2].load(Ordering::Relaxed) as f64 / 1e3,
+        KEPT_EARLIER[0].load(Ordering::Relaxed),
+        KEPT_EARLIER[1].load(Ordering::Relaxed) >> 20,
+        keep_budget() >> 20,
+    );
+}
+
+/// What the blobs of the graphics pipelines kept from the start for the
+/// draws of earlier runs may take together, in bytes
+/// (`LARP_PIPELINE_KEEP_MB`, [`KEEP_MB`] unless set; 0: none is kept and
+/// none is listed, as before). A pipeline kept alive holds about its
+/// blob's bytes on the host's side (the module comment's 11.7 GB for
+/// 95,000).
+fn keep_budget() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| parse_keep_budget(std::env::var("LARP_PIPELINE_KEEP_MB").ok().as_deref()))
+}
+
+fn parse_keep_budget(raw: Option<&str>) -> u64 {
+    raw.and_then(|mb| mb.trim().parse::<u64>().ok()).unwrap_or(KEEP_MB).saturating_mul(1 << 20)
+}
+
+/// [`keep_budget`] unless set: at the 123 KB each of the 95,000 held on
+/// average, some 4,000 pipelines, the few thousand a session draws with
+/// (the module comment's numbers; how many fit is in the start's line).
+const KEEP_MB: u64 = 512;
+
+/// `p` is one of the graphics pipelines the next draws are expected to ask
+/// for (a draw of an earlier run did, [`listed`]): it is made at the start
+/// and kept, not released for its first draw to make again
+/// ([`Pending::make`]). One made and released before this was said is
+/// queued again, to be made from its blob by a worker.
+fn want(p: &Arc<Pending>) {
+    let again = {
+        // Under the queue's lock, where a worker decides to release.
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        p.wanted.store(true, Ordering::Relaxed);
+        p.warmed.load(Ordering::Relaxed)
+            && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+            && p.made.get().is_none()
+    };
+    if again && super::skipped_shader(&p.shaders).is_none() {
+        start(p, QUEUED);
+    }
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -882,7 +1032,11 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        // Those the draws of earlier runs asked for, the last run's first,
+        // as many as fit ([`keep_budget`]).
+        let drawn = if keep_budget() == 0 { Vec::new() } else { super::created::drawn() };
+        let (wanted, wanted_bytes) = super::created::drawn_within(&drawn, keep_budget());
+        let [mut queued, mut variants, mut without_shader, mut kept] = [0u64; 4];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -894,12 +1048,32 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            if wanted.contains(p.key()) {
+                want(&p);
+                kept += 1;
+            }
             queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+                let variant = shared(Pending::quad_of(&p));
+                if wanted.contains(variant.key()) {
+                    want(&variant);
+                    kept += 1;
+                }
+                queue(&variant);
                 variants += 1;
             }
+        }
+        if keep_budget() != 0 {
+            tracing::info!(
+                "pipelines: of {} graphics pipelines the draws of earlier runs asked for, {} are made now and kept \
+                 for this run's ({} MB of blobs within LARP_PIPELINE_KEEP_MB {}; {} of them among the listed creations)",
+                drawn.len(),
+                wanted.len(),
+                wanted_bytes >> 20,
+                keep_budget() >> 20,
+                kept,
+            );
         }
         tracing::info!(
             listed = list.len(),
@@ -1334,6 +1508,7 @@ fn say_drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_for_earlier_runs_draws = KEPT_EARLIER[0].load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1410,8 +1585,21 @@ fn preload_done(made: u64) {
 }
 
 #[cfg(test)]
+#[path = "make/kept_tests.rs"]
+mod kept_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_keep_budget_is_megabytes_and_zero_keeps_none() {
+        assert_eq!(parse_keep_budget(None), KEEP_MB << 20);
+        assert_eq!(parse_keep_budget(Some("invalid")), KEEP_MB << 20);
+        assert_eq!(parse_keep_budget(Some("0")), 0);
+        assert_eq!(parse_keep_budget(Some(" 64 ")), 64 << 20);
+        assert_eq!(parse_keep_budget(Some("18446744073709551615")), u64::MAX);
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

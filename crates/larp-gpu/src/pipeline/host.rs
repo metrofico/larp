@@ -91,6 +91,20 @@ impl Default for GraphicsState {
     }
 }
 
+#[cfg(test)]
+impl GraphicsState {
+    /// A depth-only state for triangles, told from the others by `bias`.
+    pub(crate) fn depth_only(bias: i32) -> Box<GraphicsState> {
+        let mut state = GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            depth_format: DXGI_FORMAT_D32_FLOAT,
+            ..Default::default()
+        };
+        state.rasterizer.DepthBias = bias;
+        Box::new(state)
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(

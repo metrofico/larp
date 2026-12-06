@@ -967,6 +967,7 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    make::say_asks();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

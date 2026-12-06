@@ -370,6 +370,19 @@ thread_local! {
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
 }
 
+thread_local! {
+    /// The bytes of the blob [`pipeline`] last created a pipeline with on
+    /// this thread, or got from the one it made (0: none).
+    static BLOB_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of the blob of the pipeline [`pipeline`] last gave this
+/// thread (0: it gave none, or the host gave no blob for it): about what
+/// the pipeline holds on the host's side while it is alive.
+pub(crate) fn last_bytes() -> u64 {
+    BLOB_BYTES.get()
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// graphics or mesh pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
@@ -525,6 +538,7 @@ fn pipeline_in<T>(
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    BLOB_BYTES.set(0);
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
@@ -538,6 +552,7 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    BLOB_BYTES.set(blob.len() as u64);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -597,7 +612,10 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            BLOB_BYTES.set(blob.len() as u64);
+            keep(store, name, blob, replace);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -679,6 +697,7 @@ fn send(job: Job) -> bool {
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                        super::make::say_asks();
                     }
                 }
             }
