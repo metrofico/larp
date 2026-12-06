@@ -99,9 +99,9 @@ fn pending(bias: i32) -> Arc<Pending> {
 }
 
 /// The list's record of the creation of [`pending`]'s pipeline, as the
-/// title's stream gives it: the topology, the depth format and the
-/// rasterizer, each a subobject with its data at +4.
-fn record(bias: i32) -> created::Record {
+/// title's stream gives it: its shaders, then the topology, the depth
+/// format and the rasterizer, each a subobject with its data at +4.
+fn record(shaders: &[Arc<Shader>], bias: i32) -> created::Record {
     use windows::Win32::Graphics::Direct3D12::*;
     let rasterizer = D3D12_RASTERIZER_DESC {
         FillMode: D3D12_FILL_MODE_SOLID,
@@ -116,6 +116,7 @@ fn record(bias: i32) -> created::Record {
     };
     let depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT.0;
     let mut record = created::Record::new(true);
+    shaders.iter().for_each(|s| record.shader(s));
     for (kind, data) in [
         (14u32, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0.to_le_bytes()[..]),
         (16, &depth_format.to_le_bytes()[..]),
@@ -307,7 +308,7 @@ fn pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_n
     // workers compile the pipeline and its variant at the start, and the
     // variant's draw neither waits nor makes.
     let title = pending(BURST + 3);
-    created::note(title.key(), &record(BURST + 3), &title.shaders);
+    created::note(title.key(), &record(&title.shaders, BURST + 3), &title.shaders);
     queue(&title);
     settled(std::slice::from_ref(&title), released, "released");
     drawn_with(&title);
