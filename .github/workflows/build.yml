@@ -101,6 +101,26 @@ jobs:
           New-Item -ItemType Directory -Force package/bin | Out-Null
           Copy-Item target/${{ matrix.kind }}/larp.exe package/bin
           Copy-Item target/shader-replace package/bin/shader-replace -Recurse
+          # Every source of shaders/replace has what the build makes of it in the
+          # package: its container for both sizes of the view heap, the -Od
+          # containers of the one program that has them (apps/larp/build.rs), and
+          # each declaration beside its source.
+          $out = 'package/bin/shader-replace'
+          $expected = @()
+          foreach ($source in Get-ChildItem shaders/replace -File) {
+            if ($source.Extension -eq '.hlsl') {
+              $dxil = $source.BaseName + '.dxil'
+              $expected += $dxil, "heap-2097152/$dxil"
+              if ($source.BaseName -eq '191ecaed66eea3b1.compute') { $expected += "nvidia-od/$dxil", "nvidia-od/heap-2097152/$dxil" }
+            } elseif ($source.Extension -in '.views', '.interface') {
+              $expected += $source.Name
+            }
+          }
+          $missing = @($expected | Where-Object { -not (Test-Path "$out/$_" -PathType Leaf) -or (Get-Item "$out/$_").Length -eq 0 })
+          $files = @(Get-ChildItem $out -Recurse -File)
+          "shader-replace: $($files.Count) files in the package, $($expected.Count) expected from shaders/replace"
+          if ($missing.Count -ne 0) { throw "shader-replace lacks: $($missing -join ', ')" }
+          if ($files.Count -ne $expected.Count) { throw "shader-replace has files no source of shaders/replace makes" }
           Get-FileHash package/bin/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v7
         with:
