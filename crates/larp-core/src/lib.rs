@@ -4,11 +4,14 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`pipeline_seed`]: the file that carries an install's pipeline lists
+//!   to another install.
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
+pub mod pipeline_seed;
 pub mod policy;
 
 pub use config::Config;

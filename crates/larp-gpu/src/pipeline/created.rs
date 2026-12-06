@@ -464,6 +464,87 @@ pub(crate) fn drawn_within(drawn: &[(String, u64)], budget: u64) -> (HashSet<Str
     (kept, sum)
 }
 
+/// The seed list, if this start reads one (`larp_core::pipeline_seed`):
+/// the drawn pipelines and those with a quad mask variant of another
+/// install's lists, which `make::listed` takes behind this install's own.
+/// The file is `pipeline-seed.txt` beside the executable, or the one
+/// `LARP_PIPELINE_SEED` names; `LARP_PIPELINE_SEED=0` reads none, and so
+/// does a start with no such file. A file that is too long, is not text or
+/// has another first line is said and not used: the start goes on without.
+pub(crate) fn seed() -> Option<larp_core::pipeline_seed::Seed> {
+    let exe = std::env::current_exe().ok();
+    let named = std::env::var_os("LARP_PIPELINE_SEED");
+    let path = larp_core::pipeline_seed::file(named.as_deref(), exe.as_deref().and_then(Path::parent))?;
+    match read_seed(&path) {
+        Ok(seed) => seed,
+        Err(why) => {
+            tracing::warn!(file = %path.display(), why, "pipelines: the seed list is not used");
+            None
+        }
+    }
+}
+
+/// The seed of the file at `path`; `Ok(None)` if there is no such file.
+fn read_seed(path: &Path) -> Result<Option<larp_core::pipeline_seed::Seed>, String> {
+    use larp_core::pipeline_seed::{BYTES_MOST, HEAD, parse};
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    // (No more is read than a seed can be, whatever the file is.)
+    let mut bytes = Vec::new();
+    file.take(BYTES_MOST + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > BYTES_MOST {
+        return Err(format!("it is longer than a seed list can be ({} MB)", BYTES_MOST >> 20));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "it is not text".to_owned())?;
+    parse(text).map(Some).ok_or_else(|| format!("its first line is not `{HEAD}`"))
+}
+
+/// What a seed adds behind an install's own lists: its drawn pipelines
+/// that `drawn` (the own list, whole) lacks, in the seed's order, and its
+/// pipelines with a quad mask variant that `quads` lacks.
+pub(crate) fn seed_behind(
+    seed: Option<&larp_core::pipeline_seed::Seed>,
+    drawn: &[(String, u64)],
+    quads: &HashSet<String>,
+) -> (Vec<(String, u64)>, Vec<String>) {
+    let Some(seed) = seed else { return (Vec::new(), Vec::new()) };
+    let own: HashSet<&str> = drawn.iter().map(|(key, _)| key.as_str()).collect();
+    (
+        seed.drawn.iter().filter(|(key, _)| !own.contains(key.as_str())).cloned().collect(),
+        seed.quads.iter().filter(|key| !quads.contains(*key)).cloned().collect(),
+    )
+}
+
+/// Of the pipelines a start keeps (`kept`, in the lists' order, each with
+/// its blob's bytes), those whose quad mask variant no list has: not a
+/// variant itself (`variant_keys`, the keys of the listed variants) and
+/// with none listed (`with_variant`). How many they are, and those of them
+/// whose variants, each counted as its pipeline's blob, take `room` bytes
+/// at most together, with that sum: the variants a start makes and keeps
+/// with no draw of any run asking (`make::at_start`). One that does not
+/// fit is passed over for the smaller ones behind it, as in
+/// [`drawn_within`].
+pub(crate) fn variants_within<'a>(
+    kept: impl Iterator<Item = &'a (String, u64)>,
+    with_variant: &HashSet<String>,
+    variant_keys: &HashSet<String>,
+    room: u64,
+) -> (usize, HashSet<String>, u64) {
+    let mut within = HashSet::new();
+    let (mut all, mut sum) = (0, 0u64);
+    for (key, bytes) in kept.filter(|(key, _)| !variant_keys.contains(key) && !with_variant.contains(key)) {
+        all += 1;
+        let bytes = counted(*bytes);
+        if sum + bytes <= room && within.insert(key.clone()) {
+            sum += bytes;
+        }
+    }
+    (all, within, sum)
+}
+
 /// What a pipeline kept alive counts as against a budget: its blob's
 /// `bytes`, or [`DRAWN_UNKNOWN`] where they are not known (0).
 pub(crate) fn counted(bytes: u64) -> u64 {
@@ -719,9 +800,88 @@ mod registration_tests;
 #[path = "created/retry_tests.rs"]
 mod retry_tests;
 
+/// A test's start of an install with no lists: nothing is put aside, and
+/// the files are read anew by the next save.
+#[cfg(test)]
+pub(crate) fn forget() {
+    *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *DISK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seed_goes_behind_the_installs_own_lists_and_only_with_what_they_lack() {
+        use larp_core::pipeline_seed::Seed;
+        let key = |n: u32| format!("{n:032x}");
+        // (The export reads these files by the names it has of them.)
+        assert_eq!((DRAWN_FILE, QUADS_FILE), (larp_core::pipeline_seed::DRAWN_LIST, larp_core::pipeline_seed::QUADS_LIST));
+        assert_eq!(DRAWN_MOST, larp_core::pipeline_seed::MOST);
+        let own = [(key(1), 100), (key(2), 200)];
+        let own_quads = HashSet::from([key(1)]);
+        let seed = Seed {
+            drawn: vec![(key(3), 50), (key(2), 999), (key(4), 60), (key(5), 0)],
+            quads: vec![key(1), key(3)],
+            passed_over: 0,
+        };
+        assert_eq!(seed_behind(None, &own, &own_quads), (Vec::new(), Vec::new()));
+        let (behind, quads) = seed_behind(Some(&seed), &own, &own_quads);
+        assert_eq!(behind, [(key(3), 50), (key(4), 60), (key(5), 0)]);
+        assert_eq!(quads, [key(3)]);
+        // The own list takes of the budget first, the seed what it leaves.
+        let budget = 300 + 50 + 60;
+        let (kept, bytes) = drawn_within(&own, budget);
+        assert_eq!((kept.len(), bytes), (2, 300));
+        let (seeded, seeded_bytes) = drawn_within(&behind, budget - bytes);
+        assert_eq!(seeded, HashSet::from([key(3), key(4)]));
+        assert_eq!(seeded_bytes, 110);
+        // An own list that fills the budget leaves the seed nothing.
+        assert!(drawn_within(&behind, 300 - bytes).0.is_empty());
+        // In a first run the seed is all there is.
+        let (first, _) = seed_behind(Some(&seed), &[], &HashSet::new());
+        assert_eq!(first, seed.drawn);
+    }
+
+    #[test]
+    fn a_seed_file_that_is_no_seed_is_not_used_and_none_is_no_error() {
+        use larp_core::pipeline_seed::{BYTES_MOST, HEAD};
+        let dir = registration_tests::TestDir::new();
+        let path = dir.0.join("seed.txt");
+        assert_eq!(read_seed(&path), Ok(None));
+        let key = "0123456789abcdef0123456789abcdef";
+        std::fs::write(&path, format!("{HEAD}\nd {key} 7\nq {key}\nnot a line of it\n")).unwrap();
+        let seed = read_seed(&path).unwrap().unwrap();
+        assert_eq!((seed.drawn, seed.quads, seed.passed_over), (vec![(key.to_owned(), 7)], vec![key.to_owned()], 1));
+        // Another file under its name: the list of creations, bytes that
+        // are no text, and one far longer than a seed.
+        std::fs::write(&path, [&TAG[..], &[0u8; 64]].concat()).unwrap();
+        assert!(read_seed(&path).unwrap_err().contains("first line"));
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0xd8]).unwrap();
+        assert!(read_seed(&path).unwrap_err().contains("not text"));
+        let long = format!("{HEAD}\n{}", "q 0123456789abcdef0123456789abcdef\n".repeat(BYTES_MOST as usize / 35 + 1));
+        std::fs::write(&path, long).unwrap();
+        assert!(read_seed(&path).unwrap_err().contains("longer"));
+        assert!(read_seed(&dir.0).is_err(), "a folder under the seed's name");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_variants_made_ahead_are_those_of_kept_pipelines_with_none_listed_and_are_kept_while_they_fit() {
+        let key = |n: u32| format!("{n:032x}");
+        // 1 has its variant listed, and 9 is that variant; 2, 3 and 4 have none.
+        let kept = [(key(1), 100), (key(9), 110), (key(2), 300), (key(3), 0), (key(4), 200)];
+        let with_variant = HashSet::from([key(1)]);
+        let variant_keys = HashSet::from([key(9)]);
+        let within = |room| variants_within(kept.iter(), &with_variant, &variant_keys, room);
+        assert_eq!(within(u64::MAX >> 1), (3, HashSet::from([key(2), key(3), key(4)]), 500 + DRAWN_UNKNOWN));
+        // No room (`blob`, or a list that fills the budget): all for their blobs alone.
+        assert_eq!(within(0), (3, HashSet::new(), 0));
+        // The first fits, the one of no known size does not, the smaller one behind it does.
+        assert_eq!(within(500), (3, HashSet::from([key(2), key(4)]), 500));
+        assert_eq!(within(299), (3, HashSet::from([key(4)]), 200));
+    }
 
     #[test]
     fn the_drawn_list_has_the_last_run_first_and_a_start_keeps_what_fits() {

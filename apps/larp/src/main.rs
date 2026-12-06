@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod pipelineseed;
 mod run;
 mod shader;
 mod subrender;
@@ -140,6 +141,20 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
+    /// Write the seed of this install's pipeline lists: the keys of the
+    /// pipelines its draws asked for (no game data), for another install's
+    /// first start to make and keep. Beside that install's `larp.exe` as
+    /// `pipeline-seed.txt`.
+    PipelineSeed {
+        /// The pipeline cache folder to read (default:
+        /// `LARP_PIPELINE_CACHE_DIR`, else `pipelines` of the cache).
+        #[arg(long, value_name = "FOLDER")]
+        from: Option<PathBuf>,
+        /// The file to write (default: `pipeline-seed.txt` in the folder
+        /// above `larp.exe`'s).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -238,6 +253,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::PipelineSeed { from, out } => pipelineseed::run(from, out),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()

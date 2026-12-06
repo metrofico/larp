@@ -91,7 +91,7 @@ pub(super) fn vertex_container(code: &[u32], vgprs: u16) -> Vec<u8> {
 
 /// A title pipeline of its own object, as each start has them: the vertex
 /// program alone, its state told from the others' by `bias`.
-fn pending(bias: i32) -> Arc<Pending> {
+pub(super) fn pending(bias: i32) -> Arc<Pending> {
     // v_mov_b32 v0, 0; v_mov_b32 v1, 1.0; exp pos0 v0, v0, v0, v1 done; s_endpgm
     let code = [0x7e00_0280, 0x7e02_02f2, 0xf800_08cf, 0x0100_0000, 0xbf81_0000];
     let shader = crate::pipeline::shader("vertex", &vertex_container(&code, 2));
@@ -101,7 +101,7 @@ fn pending(bias: i32) -> Arc<Pending> {
 /// The list's record of the creation of [`pending`]'s pipeline, as the
 /// title's stream gives it: its shaders, then the topology, the depth
 /// format and the rasterizer, each a subobject with its data at +4.
-fn record(shaders: &[Arc<Shader>], bias: i32) -> created::Record {
+pub(super) fn record(shaders: &[Arc<Shader>], bias: i32) -> created::Record {
     use windows::Win32::Graphics::Direct3D12::*;
     let rasterizer = D3D12_RASTERIZER_DESC {
         FillMode: D3D12_FILL_MODE_SOLID,

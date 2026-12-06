@@ -197,6 +197,16 @@ jobs:
         run: >
           cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
           released_pipelines_made_ahead_are_the_ones_first_draws_make_and_stay_within_their_room
+      # As the steps above; it also sets `LARP_PIPELINE_SEED` for its own
+      # process, where it stands for another install's first run.
+      - name: Tests on the layer's host device (variants made at the start, seed list)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          LARP_SHADER_REPLACE: 0
+        run: >
+          cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
+          quad_mask_variants_made_at_the_start_and_seeded_pipelines_are_the_ones_first_draws_make_and_are_not_waited_for
 
   release:
     name: Release

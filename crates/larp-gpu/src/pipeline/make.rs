@@ -48,7 +48,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -103,6 +103,15 @@ pub(crate) struct Pending {
     /// of [`Queue::pool`], and `pooled` says so. Under the queue's lock.
     ahead_made: Mutex<Option<(HostPipeline, u64)>>,
     pooled: AtomicBool,
+    /// A start has done for it what its lists say ([`at_start`]), once.
+    planned: AtomicBool,
+    /// A quad mask variant no draw of any run asked for, made at the start
+    /// for a pipeline kept from it ([`at_start`], [`variants_ahead`]).
+    ahead_variant: AtomicBool,
+    /// Kept from the start on a guess, not for a draw of this install's
+    /// earlier runs: a variant made ahead, or one the seed list names
+    /// ([`at_start`]). Kept only within [`GUESS_ROOM`] ([`guess_fits`]).
+    guessed: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -134,6 +143,9 @@ impl Pending {
             ahead_by: AtomicU8::new(0),
             ahead_made: Mutex::new(None),
             pooled: AtomicBool::new(false),
+            planned: AtomicBool::new(false),
+            ahead_variant: AtomicBool::new(false),
+            guessed: AtomicBool::new(false),
         }
     }
 
@@ -161,6 +173,9 @@ impl Pending {
             ahead_by: AtomicU8::new(0),
             ahead_made: Mutex::new(None),
             pooled: AtomicBool::new(false),
+            planned: AtomicBool::new(false),
+            ahead_variant: AtomicBool::new(false),
+            guessed: AtomicBool::new(false),
         }
     }
 
@@ -192,6 +207,36 @@ impl Pending {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             return;
+        }
+        // A variant made ahead ([`at_start`]), with nothing asking yet: its
+        // outcome and the worker's time are counted ([`VARIANTS`]).
+        let variant_ahead =
+            (self.ahead_variant.load(Ordering::Relaxed) && self.asked.load(Ordering::Relaxed) == u64::MAX).then(Instant::now);
+        let variant_ahead_done = |outcome: usize| {
+            if let Some(began) = variant_ahead {
+                VARIANTS[outcome].fetch_add(1, Ordering::Relaxed);
+                VARIANTS[V_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        };
+        if variant_ahead.is_some() && !self.variant_possible() {
+            // Not tried: a draw that asks for it is answered as before, and
+            // says why then. (Under the queue's lock, as a release is.)
+            let unasked = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
+                if unasked {
+                    self.wanted.store(false, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                unasked
+            };
+            if unasked {
+                variant_ahead_done(V_NONE);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
         }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -228,6 +273,7 @@ impl Pending {
                 !asked
             };
             if released {
+                variant_ahead_done(V_PASSED);
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -243,10 +289,18 @@ impl Pending {
         // queue's lock is.
         let mut over = Vec::new();
         let mut aside = false;
+        let guessed = self.guessed.load(Ordering::Relaxed);
+        let mut over_room = false;
         let keep = made.is_none() || compute || {
             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             for_earlier = !asked && self.wanted.load(Ordering::Relaxed);
+            if for_earlier && guessed && !guess_fits(blob_bytes) {
+                // Released as one nothing asked for: its blob is on disk.
+                self.wanted.store(false, Ordering::Relaxed);
+                for_earlier = false;
+                over_room = true;
+            }
             if !asked && !for_earlier {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -267,12 +321,28 @@ impl Pending {
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if for_earlier && made.is_some() {
                 KEPT_EARLIER[1].fetch_add(blob_bytes, Ordering::Relaxed);
+                if variant_ahead.is_some() {
+                    VARIANTS[V_KEPT_BYTES].fetch_add(super::created::counted(blob_bytes), Ordering::Relaxed);
+                } else if guessed {
+                    SEEDED_N[S_KEPT].fetch_add(1, Ordering::Relaxed);
+                    SEEDED_N[S_KEPT_BYTES].fetch_add(super::created::counted(blob_bytes), Ordering::Relaxed);
+                }
             }
+            variant_ahead_done(match (made.is_some(), for_earlier) {
+                (false, _) => V_NONE,
+                (true, true) => V_KEPT,
+                // (A draw asked while it was being made: kept as its own.)
+                (true, false) => V_ASKED,
+            });
             self.blob_bytes.store(blob_bytes, Ordering::Relaxed);
             let _ = self.made.set(made);
             self.note_drawn();
         } else if !aside {
             RELEASED.fetch_add(1, Ordering::Relaxed);
+            variant_ahead_done(if over_room { V_OVER } else { V_BLOB });
+            if over_room && variant_ahead.is_none() {
+                SEEDED_N[S_OVER].fetch_add(1, Ordering::Relaxed);
+            }
             drop(made);
         }
         {
@@ -308,12 +378,24 @@ impl Pending {
     fn kind_now(&self) -> usize {
         let listed = self.listed.load(Ordering::Relaxed);
         match (self.base.is_some(), listed, self.warmed.load(Ordering::Relaxed)) {
+            (true, false, _) if self.ahead_variant.load(Ordering::Relaxed) => KIND_QUAD_AHEAD,
             (true, false, _) => KIND_QUAD_NEW,
             (true, true, _) => KIND_QUAD_LISTED,
             (false, _, true) => KIND_RELEASED,
             (false, true, false) => KIND_LISTED_NOT_REACHED,
             (false, false, false) => KIND_CREATED_NOW,
         }
+    }
+
+    /// Whether a quad mask variant can be made at all: every program of the
+    /// pipeline it is a variant of translates, its pixel program's code is
+    /// not a replacement's (`Shader::quad_translated`: a replacement has no
+    /// variant), and the host has not refused the pipeline itself. A
+    /// pipeline with no pixel stage has one (`super::quad_mask_stage`).
+    fn variant_possible(&self) -> bool {
+        let Some(base) = &self.base else { return false };
+        !matches!(base.made.get(), Some(None))
+            && self.shaders.iter().all(|s| s.translated().is_some_and(|t| s.stage != "pixel" || !t.replaced))
     }
 
     /// Whether it is a compute pipeline.
@@ -463,6 +545,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if first && let Some(base) = &p.base {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
+        let found = matches!(p.made.get(), Some(Some(_)));
+        if p.ahead_variant.load(Ordering::Relaxed) {
+            VARIANTS[if found { V_FOUND } else { V_AT_ASK }].fetch_add(1, Ordering::Relaxed);
+            if found {
+                let bytes = super::created::counted(p.blob_bytes.load(Ordering::Relaxed));
+                VARIANTS[V_FOUND_BYTES].fetch_add(bytes, Ordering::Relaxed);
+            }
+        } else if !p.listed.load(Ordering::Relaxed) {
+            VARIANTS[V_MISS].fetch_add(1, Ordering::Relaxed);
+        }
+    } else if first && p.guessed.load(Ordering::Relaxed) && matches!(p.made.get(), Some(Some(_))) {
+        SEEDED_N[S_FOUND].fetch_add(1, Ordering::Relaxed);
     }
     if p.pooled.load(Ordering::Relaxed) && p.made.get().is_none() {
         adopt(p);
@@ -578,13 +672,14 @@ static ASK_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// makings left to the title's threads went ([`say_made_here`]) and what
 /// the making ahead found ([`say_ahead`]).
 pub(crate) fn say_asks() {
-    static SAID: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+    static SAID: Mutex<[u64; 6]> = Mutex::new([0; 6]);
     let now = [
         FIRST_ASKS[0].load(Ordering::Relaxed),
         FIRST_ASKS[1].load(Ordering::Relaxed),
         ASK_WAITS[0].load(Ordering::Relaxed),
         HERE_IN_PLAY.iter().map(|n| n[0].load(Ordering::Relaxed)).sum(),
         AHEAD_N.iter().map(|n| n[A_MADE].load(Ordering::Relaxed) + n[A_LET_GO].load(Ordering::Relaxed)).sum(),
+        VARIANTS.iter().chain(&SEEDED_N).map(|n| n.load(Ordering::Relaxed)).sum(),
     ];
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -609,6 +704,9 @@ pub(crate) fn say_asks() {
     say_made_here();
     if ahead_on() {
         say_ahead();
+    }
+    if now[5] != 0 {
+        say_guessed();
     }
 }
 
@@ -649,6 +747,170 @@ fn want(p: &Arc<Pending>) {
     if again && super::skipped_shader(&p.shaders).is_none() {
         start(p, QUEUED);
     }
+}
+
+/// Whether the quad mask variants of the graphics pipelines a start keeps
+/// ([`want`]) are made at the start too, though no draw of any run asked
+/// for them ([`at_start`]): `LARP_PIPELINE_VARIANTS_AHEAD`.
+///
+/// The title names a variant only at the draw that leaves out pixels of
+/// its quads (`crate::draw::State::quad_pipeline`), so the first such draw
+/// with a pipeline, in any run, has the variant's pixel program translated
+/// and the pipeline compiled with the frame standing: one session's 24
+/// pipelines compiled in play took 18.1 s of its title threads, the
+/// longest 2.2 s, 3.3 s of it translating. A variant made here is the one
+/// that ask would make: the same key ([`quad_key`]), so the same
+/// [`Pending`] ([`shared`]), made by the same call ([`Pending::make`]).
+///
+/// - `1` or unset: made by the workers while the title is held at its menu
+///   (counted in the progress shown there), and kept alive within what the
+///   list of earlier runs' draws leaves of [`keep_budget`]
+///   ([`GUESS_ROOM`]); past that room, made for its blob and released, as
+///   any pipeline nothing asked for, and then not made at all at the starts
+///   that find the blob.
+/// - `blob`: none is kept alive; all are made for their blobs.
+/// - `0` or `off`: none is made before its draw, as before.
+///
+/// Off too where nothing is kept ([`keep_budget`] 0: there are no kept
+/// pipelines to make the variants of) and without blobs
+/// (`LARP_PIPELINE_BLOBS=0`: every start would compile them all anew).
+fn variants_ahead() -> u8 {
+    #[cfg(test)]
+    match VARIANTS_IN_TEST.load(Ordering::Relaxed) {
+        0 => {}
+        set => return set - 1,
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = if keep_budget() != 0 && super::blobs::blobs_on() {
+            parse_variants_ahead(std::env::var("LARP_PIPELINE_VARIANTS_AHEAD").ok().as_deref())
+        } else {
+            VARIANTS_OFF
+        };
+        tracing::info!(
+            mode = ["off", "kept within the room", "for their blobs only"][usize::from(mode)],
+            "pipelines: the quad mask variants of the pipelines kept from the start are made at the start too \
+             (LARP_PIPELINE_VARIANTS_AHEAD; not with LARP_PIPELINE_KEEP_MB=0 or LARP_PIPELINE_BLOBS=0)"
+        );
+        mode
+    })
+}
+
+const VARIANTS_OFF: u8 = 0;
+const VARIANTS_KEPT: u8 = 1;
+const VARIANTS_BLOB: u8 = 2;
+
+fn parse_variants_ahead(raw: Option<&str>) -> u8 {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off") => VARIANTS_OFF,
+        Some("blob" | "blobs") => VARIANTS_BLOB,
+        _ => VARIANTS_KEPT,
+    }
+}
+
+/// A test's word in place of the switch (1 + the mode).
+#[cfg(test)]
+static VARIANTS_IN_TEST: AtomicU8 = AtomicU8::new(0);
+
+/// The quad mask variants made ahead at the start ([`at_start`]): queued;
+/// then what became of each a worker reached with nothing asking yet (kept
+/// alive, and the bytes those count as; made for its blob and released;
+/// not made, its blob on disk; made and released, past [`GUESS_ROOM`];
+/// none to make, [`Pending::variant_possible`] or the host's refusal; a
+/// draw asked for it meanwhile), and the workers' microseconds for them.
+/// And the first asks for a variant by this run's draws: for one kept
+/// alive (and the bytes those count as), for one made ahead and not kept
+/// (made then, from its blob), and for one of no list that no start made
+/// ahead (of a pipeline not kept, or with the switch off: made then).
+static VARIANTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const V_QUEUED: usize = 0;
+const V_KEPT: usize = 1;
+const V_KEPT_BYTES: usize = 2;
+const V_BLOB: usize = 3;
+const V_PASSED: usize = 4;
+const V_OVER: usize = 5;
+const V_NONE: usize = 6;
+const V_ASKED: usize = 7;
+const V_US: usize = 8;
+const V_FOUND: usize = 9;
+const V_FOUND_BYTES: usize = 10;
+const V_AT_ASK: usize = 11;
+const V_MISS: usize = 12;
+
+/// The pipelines only the seed list names (`super::created::seed`) that a
+/// start kept, and the bytes they count as; those made and released, past
+/// [`GUESS_ROOM`]; and the first asks that found theirs kept.
+static SEEDED_N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const S_KEPT: usize = 0;
+const S_KEPT_BYTES: usize = 1;
+const S_OVER: usize = 2;
+const S_FOUND: usize = 3;
+
+/// What the pipelines kept from the start on a guess may count as
+/// together, in bytes of their blobs ([`Pending::guessed`]: the variants
+/// made ahead and those only the seed list names): what the list of this
+/// install's own earlier runs leaves of [`keep_budget`] ([`listed`]). And
+/// what those kept count as so far. Both under the queue's lock.
+static GUESS_ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static GUESSED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether one kept on a guess, made with a blob of `blob_bytes`, is within
+/// [`GUESS_ROOM`] with those kept so far, and counted among them if so.
+/// Which are kept is chosen at the start by sizes that are estimates (a
+/// variant's by its pipeline's blob, a seeded pipeline's by another PC's
+/// blob: [`listed`]); this is by the blob each was made with. Called under
+/// the queue's lock.
+fn guess_fits(blob_bytes: u64) -> bool {
+    let with = GUESSED_BYTES.load(Ordering::Relaxed).saturating_add(super::created::counted(blob_bytes));
+    let fits = with <= GUESS_ROOM.load(Ordering::Relaxed);
+    if fits {
+        GUESSED_BYTES.store(with, Ordering::Relaxed);
+    }
+    fits
+}
+
+/// The run's line of the pipelines kept from the start on a guess, so far:
+/// the quad mask variants made ahead ([`variants_ahead`]) and the pipelines
+/// of the seed list. Said with [`say_asks`].
+fn say_guessed() {
+    let v = |i: usize| VARIANTS[i].load(Ordering::Relaxed);
+    let s = |i: usize| SEEDED_N[i].load(Ordering::Relaxed);
+    let room = match GUESS_ROOM.load(Ordering::Relaxed) {
+        u64::MAX => keep_budget(),
+        room => room,
+    };
+    tracing::info!(
+        "quad mask variants made at the start for the pipelines kept from it, with no draw asking yet \
+         (LARP_PIPELINE_VARIANTS_AHEAD), this run:\n  queued {}; kept {} ({} MB of blobs), made for their blob and \
+         released {}, not made with their blob on disk {}, made and released past the room {}, none to make (a \
+         replaced or untranslated pixel program, or refused by the host) {}, asked for by a draw meanwhile {}; the \
+         workers' {:.1} ms\n  first asks for a variant: found theirs kept {} ({} MB), made theirs then from the blob \
+         made ahead {}, of no list and none made ahead (misses, made then) {}; kept and not asked for yet {} ({} \
+         MB)\n  pipelines only the seed list names (LARP_PIPELINE_SEED): kept {} ({} MB), made and released past the \
+         room {}, first asks that found theirs kept {}\n  room for both beside the list of this install's own runs \
+         {} MB, {} MB of it taken",
+        v(V_QUEUED),
+        v(V_KEPT),
+        v(V_KEPT_BYTES) >> 20,
+        v(V_BLOB),
+        v(V_PASSED),
+        v(V_OVER),
+        v(V_NONE),
+        v(V_ASKED),
+        v(V_US) as f64 / 1e3,
+        v(V_FOUND),
+        v(V_FOUND_BYTES) >> 20,
+        v(V_AT_ASK),
+        v(V_MISS),
+        v(V_KEPT).saturating_sub(v(V_FOUND)),
+        v(V_KEPT_BYTES).saturating_sub(v(V_FOUND_BYTES)) >> 20,
+        s(S_KEPT),
+        s(S_KEPT_BYTES) >> 20,
+        s(S_OVER),
+        s(S_FOUND),
+        room >> 20,
+        GUESSED_BYTES.load(Ordering::Relaxed) >> 20,
+    );
 }
 
 /// Whether released graphics pipelines are made ahead of their first draw
@@ -1456,18 +1718,20 @@ static QUAD_NEW_OF_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Why a pipeline a title thread makes in play was not there for its ask
 /// ([`Pending::kind_now`]).
-const KINDS_NAMED: [&str; 5] = [
+const KINDS_NAMED: [&str; 6] = [
     "quad mask variants no run had asked for before (known only at their draw; listed now for the next start)",
     "quad mask variants the list had",
     "pipelines the title created in this run that the list of earlier runs' creations lacked",
     "listed pipelines no worker had reached",
     "pipelines made at the start and released, their blob for the first draw",
+    "quad mask variants made ahead at the start and not kept, their blob for the first draw",
 ];
 const KIND_QUAD_NEW: usize = 0;
 const KIND_QUAD_LISTED: usize = 1;
 const KIND_CREATED_NOW: usize = 2;
 const KIND_LISTED_NOT_REACHED: usize = 3;
 const KIND_RELEASED: usize = 4;
+const KIND_QUAD_AHEAD: usize = 5;
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
@@ -1609,7 +1873,87 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let p = shared(p);
     placed(&p, 1);
     queue(&p);
+    if SEEDED.load(Ordering::Relaxed) {
+        // What the lists say of one the list of creations lacks: every
+        // one, in a first run with a seed list.
+        let plan = PLAN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(plan) = plan {
+            at_start(&p, &plan);
+        }
+    }
     p
+}
+
+/// What a start's lists say of the title's pipelines, by key ([`listed`]).
+struct Plan {
+    /// Those made at the start and kept ([`want`]): the graphics pipelines
+    /// the draws of earlier runs asked for, variants among them by their
+    /// own keys, as many as fit.
+    wanted: HashSet<String>,
+    /// Of them, those only the seed list names: kept on a guess
+    /// ([`Pending::guessed`]).
+    seeded: HashSet<String>,
+    /// The pipelines a draw asked a quad mask variant of: made with them.
+    with_variant: HashSet<String>,
+    /// Whether the variants of the other kept ones are made too
+    /// ([`variants_ahead`]), and the pipelines whose are kept alive.
+    variants: bool,
+    kept_variants: HashSet<String>,
+}
+
+/// The start's plan, for the creations that come once it is made, where a
+/// seed list was read ([`SEEDED`]): a run of an install with no list of
+/// creations yet has every pipeline from the title's own creation of it.
+static PLAN: Mutex<Option<Arc<Plan>>> = Mutex::new(None);
+static SEEDED: AtomicBool = AtomicBool::new(false);
+
+/// Does for the title pipeline `p`, listed or just created, what the
+/// start's lists say, once: it is queued; kept if a draw of an earlier run
+/// asked for it; its quad mask variant ([`Pending::quad_of`]) is queued
+/// with it if a draw asked for that; and if none did and `p` is kept, the
+/// variant is queued all the same ([`variants_ahead`]), to be kept or made
+/// for its blob alone. How many it kept, the listed variants and the
+/// variants made ahead it queued.
+fn at_start(p: &Arc<Pending>, plan: &Plan) -> [u64; 3] {
+    if p.base.is_some() || p.planned.swap(true, Ordering::Relaxed) {
+        return [0; 3];
+    }
+    let keep = |q: &Arc<Pending>, guessed: bool| {
+        if guessed {
+            q.guessed.store(true, Ordering::Relaxed);
+        }
+        want(q);
+    };
+    let [mut kept, mut variants, mut ahead] = [0u64; 3];
+    let wanted = plan.wanted.contains(p.key());
+    if wanted {
+        keep(p, plan.seeded.contains(p.key()));
+        kept += 1;
+    }
+    queue(p);
+    if p.graphics.is_none() {
+        return [kept, 0, 0];
+    }
+    if plan.with_variant.contains(p.key()) {
+        let variant = shared(Pending::quad_of(p));
+        variant.listed.store(true, Ordering::Relaxed);
+        if plan.wanted.contains(variant.key()) {
+            keep(&variant, plan.seeded.contains(variant.key()));
+            kept += 1;
+        }
+        queue(&variant);
+        variants += 1;
+    } else if wanted && plan.variants {
+        let variant = shared(Pending::quad_of(p));
+        variant.ahead_variant.store(true, Ordering::Relaxed);
+        if plan.kept_variants.contains(p.key()) {
+            keep(&variant, true);
+        }
+        VARIANTS[V_QUEUED].fetch_add(1, Ordering::Relaxed);
+        queue(&variant);
+        ahead += 1;
+    }
+    [kept, variants, ahead]
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1630,18 +1974,55 @@ fn listed() {
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
+        let mut with_variant = super::created::quads();
         // Those the draws of earlier runs asked for, the last run's first,
         // as many as fit ([`keep_budget`]).
         let drawn = if keep_budget() == 0 { Vec::new() } else { super::created::drawn() };
         // (Those made ahead in play have what the list leaves, and an
         // eighth at the least: [`ahead_room`].)
         let for_list = if ahead_on() { keep_budget() - keep_budget() / 8 } else { keep_budget() };
-        let (wanted, wanted_bytes) = super::created::drawn_within(&drawn, for_list);
-        if ahead_on() {
-            AHEAD_ROOM.store(keep_budget() - wanted_bytes, Ordering::Relaxed);
+        let (mut wanted, wanted_bytes) = super::created::drawn_within(&drawn, for_list);
+        // Behind this install's own lists, those of the seed list
+        // (`super::created::seed`): what it names that the own lists lack,
+        // within what they leave. Not read where nothing is kept.
+        let seed = if keep_budget() == 0 { None } else { super::created::seed() };
+        let (seed_drawn, seed_quads) = super::created::seed_behind(seed.as_ref(), &drawn, &with_variant);
+        let (seeded, seeded_bytes) = super::created::drawn_within(&seed_drawn, for_list - wanted_bytes);
+        with_variant.extend(seed_quads.iter().cloned());
+        // The quad mask variants no list has, of the pipelines kept
+        // ([`variants_ahead`]): kept alive in the order of the lists while
+        // they fit in what is left, each counted as its pipeline's blob (its
+        // own is not known before it is first made).
+        let mode = variants_ahead();
+        let variant_keys: HashSet<String> = with_variant.iter().map(|key| quad_key(key)).collect();
+        let kept_in_order = drawn
+            .iter()
+            .filter(|(key, _)| wanted.contains(key))
+            .chain(seed_drawn.iter().filter(|(key, _)| seeded.contains(key)));
+        let room = if mode == VARIANTS_KEPT { for_list - wanted_bytes - seeded_bytes } else { 0 };
+        let (variants_most, kept_variants, variants_bytes) = if mode == VARIANTS_OFF {
+            (0, HashSet::new(), 0)
+        } else {
+            super::created::variants_within(kept_in_order, &with_variant, &variant_keys, room)
+        };
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            GUESS_ROOM.store(for_list - wanted_bytes, Ordering::Relaxed);
+            GUESSED_BYTES.store(0, Ordering::Relaxed);
         }
-        let [mut queued, mut variants, mut without_shader, mut kept] = [0u64; 4];
+        if ahead_on() {
+            AHEAD_ROOM.store(keep_budget() - wanted_bytes - seeded_bytes - variants_bytes, Ordering::Relaxed);
+        }
+        let own_kept = wanted.len();
+        wanted.extend(seeded.iter().cloned());
+        let plan = Arc::new(Plan { wanted, seeded, with_variant, variants: mode != VARIANTS_OFF, kept_variants });
+        // (Before the list is gone through: a creation of the title's
+        // either sees the plan or is in [`SHARED`] by the time those are
+        // gone through below.)
+        *PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(plan.clone());
+        SEEDED.store(seed.is_some(), Ordering::Relaxed);
+        let Plan { wanted, seeded, kept_variants, .. } = &*plan;
+        let [mut queued, mut variants, mut without_shader, mut kept, mut ahead] = [0u64; 5];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1655,22 +2036,56 @@ fn listed() {
             let p = shared(Pending::new(shaders, listed.graphics()));
             p.listed.store(true, Ordering::Relaxed);
             placed(&p, 0);
-            if wanted.contains(p.key()) {
-                want(&p);
-                kept += 1;
-            }
-            queue(&p);
+            let did = at_start(&p, &plan);
+            kept += did[0];
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                let variant = shared(Pending::quad_of(&p));
-                variant.listed.store(true, Ordering::Relaxed);
-                if wanted.contains(variant.key()) {
-                    want(&variant);
-                    kept += 1;
-                }
-                queue(&variant);
-                variants += 1;
+            variants += did[1];
+            ahead += did[2];
+        }
+        if seed.is_some() {
+            // The title's creations so far that the list of creations
+            // lacks: in a first run with a seed list, all of them.
+            let created: Vec<Arc<Pending>> = {
+                let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                shared.as_ref().map_or_else(Vec::new, |all| all.values().cloned().collect())
+            };
+            for p in &created {
+                let did = at_start(p, &plan);
+                kept += did[0];
+                variants += did[1];
+                ahead += did[2];
             }
+        }
+        if let Some(seed) = &seed {
+            tracing::info!(
+                "pipelines: the seed list names {} graphics pipelines draws asked for and {} with a quad mask variant \
+                 ({} of its lines passed over); {} and {} of them are not in this install's own lists, and {} of \
+                 those are made now and kept as its own are ({} MB of blobs by the seed's sizes, within what the own \
+                 list leaves of LARP_PIPELINE_KEEP_MB). One the title has not created yet is made and kept when it \
+                 is. LARP_PIPELINE_SEED=0 reads none",
+                seed.drawn.len(),
+                seed.quads.len(),
+                seed.passed_over,
+                seed_drawn.len(),
+                seed_quads.len(),
+                seeded.len(),
+                seeded_bytes >> 20,
+            );
+        }
+        if mode != VARIANTS_OFF {
+            tracing::info!(
+                "pipelines: of the {} kept for the draws of earlier runs, {} have no quad mask variant in the lists \
+                 (the others are variants themselves, or have theirs listed): those variants are made now too, {} \
+                 queued (the rest are of pipelines the title has not created yet), {} of them to be kept ({} MB by \
+                 their pipelines' blobs, within the {} MB the list leaves) and the rest for their blobs alone \
+                 (LARP_PIPELINE_VARIANTS_AHEAD; `blob` keeps none, 0 makes none)",
+                wanted.len(),
+                variants_most,
+                ahead,
+                kept_variants.len(),
+                variants_bytes >> 20,
+                room >> 20,
+            );
         }
         if keep_budget() != 0 {
             let drawn_bytes: u64 = drawn.iter().map(|(_, bytes)| super::created::counted(*bytes)).sum();
@@ -1679,12 +2094,12 @@ fn listed() {
                  for this run's ({} MB of blobs within the list's {} MB of LARP_PIPELINE_KEEP_MB {}; {} of them \
                  among the listed creations); the other {} did not fit, {} MB of blobs",
                 drawn.len(),
-                wanted.len(),
+                own_kept,
                 wanted_bytes >> 20,
                 for_list >> 20,
                 keep_budget() >> 20,
                 kept,
-                drawn.len() - wanted.len(),
+                drawn.len() - own_kept,
                 drawn_bytes.saturating_sub(wanted_bytes) >> 20,
             );
         }
@@ -1692,6 +2107,7 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            quad_mask_variants_made_ahead = ahead,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -2370,6 +2786,10 @@ mod kept_tests;
 mod ahead_tests;
 
 #[cfg(test)]
+#[path = "make/variants_tests.rs"]
+mod variants_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2469,6 +2889,36 @@ mod tests {
         assert!(parse_ahead(Some("ON")));
         assert!(!parse_ahead(Some("0")));
         assert!(!parse_ahead(Some("off")));
+    }
+
+    #[test]
+    fn the_variants_are_made_ahead_and_kept_unless_set_to_blob_or_off() {
+        assert_eq!(parse_variants_ahead(None), VARIANTS_KEPT);
+        assert_eq!(parse_variants_ahead(Some("1")), VARIANTS_KEPT);
+        assert_eq!(parse_variants_ahead(Some("anything")), VARIANTS_KEPT);
+        assert_eq!(parse_variants_ahead(Some(" Blob ")), VARIANTS_BLOB);
+        assert_eq!(parse_variants_ahead(Some("0")), VARIANTS_OFF);
+        assert_eq!(parse_variants_ahead(Some("OFF")), VARIANTS_OFF);
+    }
+
+    #[test]
+    fn what_is_kept_on_a_guess_stays_within_its_room_by_the_blobs_it_is_made_with() {
+        // (The two are the queue's: no other test of this process may be
+        // between a start's setting of them and its workers.)
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = [GUESS_ROOM.load(Ordering::Relaxed), GUESSED_BYTES.load(Ordering::Relaxed)];
+        GUESS_ROOM.store(300 << 10, Ordering::Relaxed);
+        GUESSED_BYTES.store(0, Ordering::Relaxed);
+        assert!(guess_fits(100 << 10));
+        // One of no known size counts as a mean one (128 KB).
+        assert!(guess_fits(0));
+        assert!(!guess_fits(100 << 10), "228 KB and 100 KB within 300 KB");
+        assert_eq!(GUESSED_BYTES.load(Ordering::Relaxed), 228 << 10);
+        assert!(guess_fits(72 << 10));
+        assert!(!guess_fits(1));
+        assert!(!guess_fits(u64::MAX));
+        GUESS_ROOM.store(before[0], Ordering::Relaxed);
+        GUESSED_BYTES.store(before[1], Ordering::Relaxed);
     }
 
     #[test]
