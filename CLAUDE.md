@@ -7,6 +7,10 @@ Antes de construir una pieza, buscar si ya existe una que se pueda enchufar
 cuando no existe, no se puede integrar por licencia o técnica, o se midió que
 no sirve. La propuesta debe decir qué se buscó y por qué no alcanza.
 
+Si la pieza no existe y podemos construirla, se construye. Si existe una
+referencia que ayude (código abierto, especificación, paper), se estudia y se
+parte de ella para superarla, respetando su licencia.
+
 Ya comprobado:
 
 - Ensamblar y desensamblar shaders de consola (GFX10 / RDNA2):
@@ -33,6 +37,21 @@ de bloqueos (`crates/larp-gpu/src/stall.rs`).
 
 No afirmar nada de memoria sobre drivers, extensiones o SDKs: citar el código
 del repo o una fuente primaria, y decir qué quedó sin comprobar.
+
+## 3. Cuándo se ejecutan las pruebas
+
+No se ejecuta la batería de pruebas tras cada cambio pequeño. Se ejecuta al
+terminar un conjunto grande de funcionalidad; ahí se itera y se corrige hasta
+que pase. Mientras se escribe basta con que compile.
+
+## 4. Calidad del código
+
+Prohibido:
+
+- fugas de memoria o de recursos (memoria, handles, objetos de GPU, hilos):
+  todo lo que se adquiere tiene dueño y se libera;
+- código que no sea relevante para la tarea: sin funciones sin uso, sin
+  abstracciones para casos hipotéticos, sin restos de depuración.
 
 ## Qué se puede ejecutar dónde
 
