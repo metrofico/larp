@@ -1,15 +1,6 @@
 # What differs today between our decoder and LLVM's (`llvm_oracle.rs`), one
 # line per candidate as the test says it. Lines starting with `#` are notes.
 
-# Named as the generation before: on this one LLVM has the fused forms in
-# their place (`-mcpu=gfx1010` gives our names, `-mcpu=gfx1030` these). The
-# translation multiplies and adds in two steps for our names (`lower.rs`).
-VOP2 0x6: we read v_mac_legacy_f32, LLVM reads v_fmac_legacy_f32
-VOP3 0x106: we read v_mac_legacy_f32, LLVM reads v_fmac_legacy_f32
-VOP3 0x140: we read v_mad_legacy_f32, LLVM reads v_fma_legacy_f32
-VOP2 0x6 literal: we read v_mac_legacy_f32, LLVM reads v_fmac_legacy_f32
-VOP3 0x140 literal: we read v_mad_legacy_f32, LLVM reads v_fma_legacy_f32
-
 # Opcodes LLVM names that our tables lack: a program with one does not
 # translate.
 MIMG 0x61: not in our tables, LLVM reads image_gather4h
