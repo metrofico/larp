@@ -145,6 +145,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ## 5. How to Report a Bug Properly (`larp zip-logs`)
 
+A run's log already holds its figures, so two runs can be set side by side from their logs alone. The last line of each kind is the whole run's:
+
+- `times between presents over the run: ...`: frames, median, 99th and 99.9th percentile, longest, and how many frames took 50 ms and 100 ms or longer.
+- `hitch: a frame began after ... this run: N hitches, S s, by longest wait: ...`: every frame that took `LARP_HITCH_MS` (500 ms) or longer, and what the layer was waiting for. The `hitch:` lines above it name the threads and their waits.
+
 If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
 
 1. Open **PowerShell** or **Command Prompt** and run:

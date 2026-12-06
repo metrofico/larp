@@ -73,8 +73,12 @@ Prohibido:
   caché de traducciones (`larp_shader::sources`): todos los usuarios
   recompilan sus shaders en el siguiente arranque. Las pruebas van en
   `crates/larp-shader/tests/`, que no entra en esa clave.
-- `larp-gpu`, `larp-hle` y `apps/larp` solo compilan en Windows. Las pruebas
-  que ejecutan shaders en la GPU o en WARP son solo de Windows.
+- `larp-gpu`, `larp-hle` y `apps/larp` solo se enlazan en Windows, pero se
+  comprueba desde Linux que compilan: `tools/check-windows.sh` (medio minuto
+  todo el workspace con sus pruebas; acepta otro comando, p. ej.
+  `tools/check-windows.sh clippy -p larp-gpu`). Se ejecuta antes de cada
+  push. Las pruebas que ejecutan shaders en la GPU o en WARP son solo de
+  Windows.
 - Windows se compila y se prueba en GitHub (`.github/workflows/build.yml`):
   cada push a `main` cuesta unos 8 minutos, así que se empuja al cerrar un
   bloque, no por cada cambio. Las máquinas de GitHub no tienen GPU; las

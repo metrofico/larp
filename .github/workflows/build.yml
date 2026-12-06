@@ -80,7 +80,10 @@ jobs:
 
   windows-tests:
     name: Tests (Windows)
-    runs-on: windows-2022
+    # Windows Server 2025: the D3D12 of 2022 stops at shader model 6.5
+    # whatever the adapter (run 47615431076: `SM 0x65 only` with the
+    # adapter below, `0x62` without it).
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain of rust-toolchain.toml
