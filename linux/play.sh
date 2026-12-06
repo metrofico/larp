@@ -24,7 +24,7 @@ RUN_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-run) RUN=0; shift ;;
-    -h|--help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; RUN_ARGS+=("$@"); break ;;
     *) RUN_ARGS+=("$1"); shift ;;
   esac
