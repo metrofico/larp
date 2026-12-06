@@ -148,6 +148,8 @@ jobs:
         timeout-minutes: 15
         env:
           LARP_WARP: 1
+          # Off by default; the test of the card's detiling asks for it.
+          LARP_TEXTURE_DETILE_GPU_MB: 128
         run: >
           cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
           every_rebound_stride_table_lives_until_the_list_is_released

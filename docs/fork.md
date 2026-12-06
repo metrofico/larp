@@ -10,6 +10,23 @@ Ningún cambio de rendimiento se ha medido con el título, porque aquí no se
 puede ejecutar; la columna «por medir» dice qué línea del log comparar entre
 dos ejecuciones de la misma escena, con el interruptor en cada posición.
 
+## Estado tras la primera prueba con el juego (6 dic 2026)
+
+Primera sesión real (RTX 5070 Ti Laptop). Medido:
+
+- Tirones de 500 ms o más por rehacer pipelines: 39,9 s en la primera
+  sesión, 0,9 s en la segunda (lista de la fase 1: 1.407 de 1.450 primeros
+  dibujos encontraron su pipeline hecho). Arranque con caché: 34,9 s.
+- La predicción de la fase 5 acertó 12 de 2.510: sin efecto visible aún.
+- Imagen: luces y sombras en bloques y pelo aclarado al sol, que el build
+  de upstream del usuario no mostraba. Por eso **los dos cambios que tocan
+  la imagen quedan apagados por defecto** hasta saber cuál fue:
+  `LARP_FMA_LEGACY` (ahora `1` la enciende) y
+  `LARP_TEXTURE_DETILE_GPU_MB` (ahora `128` la enciende). Ninguno tenía
+  prueba con contenido real; las tablas de las fases 0 y 4 dicen el
+  interruptor con su valor antiguo.
+- Sin explicar: un 4 % de frames de 50 a 100 ms sin espera de la capa.
+
 ## Cómo probar un build
 
 1. Instalar la versión FULL de upstream (trae DLSS, FSR, Agility SDK y los

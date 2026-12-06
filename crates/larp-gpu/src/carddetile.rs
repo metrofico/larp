@@ -69,7 +69,11 @@ fn proven(layout: &Layout) -> bool {
 
 /// The most bytes of rows that wait for one drain to be detiled on the
 /// card, and the most the kept buffers hold: `LARP_TEXTURE_DETILE_GPU_MB`
-/// (0: every upload is detiled by the CPU, as before).
+/// (0, and without the variable: every upload is detiled by the CPU, as
+/// before). Off unless asked for: the first session with the title on the
+/// card's detiling (RTX 5070 Ti, 2026-12-06) showed lighting in blocks that
+/// the CPU's build before did not, and which of this and the fused legacy
+/// multiply-add (`LARP_FMA_LEGACY`) did it is not yet told apart.
 pub(crate) fn most() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
     *MOST.get_or_init(|| parse_most(std::env::var("LARP_TEXTURE_DETILE_GPU_MB").ok().as_deref()))
@@ -77,8 +81,9 @@ pub(crate) fn most() -> u64 {
 
 fn parse_most(raw: Option<&str>) -> u64 {
     match raw.map(str::trim) {
+        None => 0,
         Some(off) if off.eq_ignore_ascii_case("off") => 0,
-        raw => raw.and_then(|n| n.parse::<u64>().ok()).map_or(128, |n| n.min(2048)) << 20,
+        Some(n) => n.parse::<u64>().map_or(128, |n| n.min(2048)) << 20,
     }
 }
 
@@ -383,7 +388,7 @@ mod tests {
 
     #[test]
     fn the_switch() {
-        assert_eq!(parse_most(None), 128 << 20);
+        assert_eq!(parse_most(None), 0);
         assert_eq!(parse_most(Some("0")), 0);
         assert_eq!(parse_most(Some(" 64 ")), 64 << 20);
         assert_eq!(parse_most(Some("off")), 0);

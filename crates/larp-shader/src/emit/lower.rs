@@ -2159,11 +2159,14 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     n
 }
 
-/// Whether the legacy multiply-adds are lowered fused ([`Lower::legacy_fma`]): unless
-/// `LARP_FMA_LEGACY=0`.
+/// Whether the legacy multiply-adds are lowered fused ([`Lower::legacy_fma`]): only with
+/// `LARP_FMA_LEGACY=1`. Off unless asked for: the first session with the title on the
+/// fused form (RTX 5070 Ti, 2026-12-06) showed lighting in blocks and hair lit to
+/// blond in sunlight that the two-operation form of before did not, and which of this
+/// and the card's detiling did it is not yet told apart.
 fn fused_legacy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_FMA_LEGACY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("LARP_FMA_LEGACY").is_some_and(|v| v == "1"))
 }
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -5019,7 +5022,7 @@ impl<'a> Lower<'a> {
     /// elsewhere the fused multiply-add ([`Self::fmad`]). A source multiplied by itself
     /// is the fused form for every value (the product of a zero by itself is +0).
     ///
-    /// `LARP_FMA_LEGACY=0`: the product and the sum as two operations, each rounded, as
+    /// Without `LARP_FMA_LEGACY=1`: the product and the sum as two operations, each rounded, as
     /// the first GFX10 parts' `v_mad_legacy_f32` gives it and as this was translated
     /// before.
     fn legacy_fma(&mut self, inst: &Inst, a: V, b: V, addend: V) -> V {
