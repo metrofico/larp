@@ -12764,7 +12764,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -13207,6 +13207,7 @@ impl Meter {
         if let Some(us) = us {
             self.intervals.push(us);
             self.run.add(us);
+            crate::watch::note_frame_us(u64::from(us));
         }
         // Before the lines below take their counts.
         if crate::framecosts::on() {
