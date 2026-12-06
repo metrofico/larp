@@ -47,6 +47,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
 ## Quickstart
 
+**One step (this fork):** from a clone, `./linux/play.sh` installs what is missing (with `pacman`; other distributions: the lists above), builds, prepares the Proton prefix once, asks once for the game's folder and starts the title. Run it again to play, or after `git pull` to rebuild and play. `./linux/play.sh --no-run` does everything but start the title. The steps below are what it runs.
+
 1. **Cross-compile `larp.exe` and replacement DXIL shaders:**
 
    ```bash
