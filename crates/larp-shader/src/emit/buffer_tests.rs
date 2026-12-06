@@ -301,7 +301,32 @@ mod gpu {
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Loads the software adapter of `LARP_WARP_DLL` in place of Windows' own: the full
+    /// path of a `d3d10warp.dll` of Microsoft's package Microsoft.Direct3D.WARP, for a
+    /// machine without a GPU whose own has no shader model 6.6 (Windows Server 2022's:
+    /// 6.2, and every test here fails for want of a device). The package's README has it
+    /// loaded by full path before anything of D3D is made; it stays loaded for the
+    /// process.
+    fn newer_warp() {
+        use std::os::windows::ffi::OsStrExt;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let Some(path) = std::env::var_os("LARP_WARP_DLL") else {
+                return;
+            };
+            let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+            // SAFETY: a NUL-terminated path; the module is never freed.
+            let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+            assert!(
+                !module.is_null(),
+                "LARP_WARP_DLL {path:?} did not load: {}",
+                std::io::Error::last_os_error()
+            );
+        });
+    }
+
     fn device(warp: bool) -> Result<Host, String> {
+        newer_warp();
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {

@@ -1,14 +1,22 @@
 name: build
 
 # Every push to main and every pull request: the tests that need no GPU, on
-# Linux, and the Windows builds with their tests. A tag `v*` also publishes
-# the builds as a release.
+# Linux, and on Windows the two builds and the tests, each its own job so
+# that the run takes what the longest of them takes. A tag `v*` also
+# publishes the builds as a release. A push that only changes text runs
+# nothing.
+#
+# The first run (597a40e, every job from nothing): Linux 1 min 8 s; the
+# release build 7 min 29 s and the diagnostics build after it in the same
+# job; the Windows tests 7 min 38 s to compile and 2 s to run.
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -26,43 +34,48 @@ jobs:
       - uses: actions/checkout@v7
       - name: Toolchain of rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
       - name: LLVM, the decoder's second source
         run: sudo apt-get update && sudo apt-get install -y llvm
       - run: cargo test -p larp-shader -p larp-formats -p larp-core
       - run: cargo test -p larp-shader --test llvm_oracle -- --ignored
 
   windows:
-    name: Windows builds
+    name: Windows build (${{ matrix.kind }})
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # To play.
+          - kind: release
+            build: --release
+            artifact: larp-windows
+          # Debug-level logs and the debugging switches: to report a problem.
+          - kind: diag
+            build: --profile diag --features diagnostics
+            artifact: larp-windows-diagnostics
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain of rust-toolchain.toml
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Release build (to play)
-        run: cargo build --release -p larp
-      - name: Diagnostics build (debug-level logs, frame capture)
-        run: cargo build --profile diag -p larp --features diagnostics
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.kind }}
+      - run: cargo build -p larp ${{ matrix.build }}
       # The layout of an UPDATE zip: extracted over a `Larp\` folder.
       - name: Package
         shell: pwsh
         run: |
-          foreach ($kind in 'release', 'diag') {
-            $bin = "package/$kind/bin"
-            New-Item -ItemType Directory -Force $bin | Out-Null
-            Copy-Item "target/$kind/larp.exe" $bin
-            Copy-Item target/shader-replace "$bin/shader-replace" -Recurse
-          }
-          Get-FileHash package/*/bin/larp.exe -Algorithm SHA256 | Format-List
+          New-Item -ItemType Directory -Force package/bin | Out-Null
+          Copy-Item target/${{ matrix.kind }}/larp.exe package/bin
+          Copy-Item target/shader-replace package/bin/shader-replace -Recurse
+          Get-FileHash package/bin/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v7
         with:
-          name: larp-windows
-          path: package/release
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: larp-windows-diagnostics
-          path: package/diag
+          name: ${{ matrix.artifact }}
+          path: package
           if-no-files-found: error
 
   windows-tests:
@@ -73,7 +86,23 @@ jobs:
       - name: Toolchain of rust-toolchain.toml
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo test --workspace
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      # The machine has no GPU and its Windows' software adapter stops at
+      # shader model 6.2; the tests that run translated shaders need 6.6
+      # (`LARP_WARP_DLL`, `crates/larp-shader/src/emit/buffer_tests.rs`).
+      - name: Microsoft's software adapter (Microsoft.Direct3D.WARP 1.0.23)
+        shell: pwsh
+        run: |
+          $package = "$env:RUNNER_TEMP\warp.nupkg"
+          Invoke-WebRequest https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.23/microsoft.direct3d.warp.1.0.23.nupkg -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "the package's SHA-256 is $hash" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($package, "$env:RUNNER_TEMP\warp")
+          "LARP_WARP_DLL=$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll" >> $env:GITHUB_ENV
+      - run: cargo test --workspace --no-fail-fast
 
   release:
     name: Release

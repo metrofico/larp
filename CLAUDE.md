@@ -75,5 +75,10 @@ Prohibido:
   `crates/larp-shader/tests/`, que no entra en esa clave.
 - `larp-gpu`, `larp-hle` y `apps/larp` solo compilan en Windows. Las pruebas
   que ejecutan shaders en la GPU o en WARP son solo de Windows.
+- Windows se compila y se prueba en GitHub (`.github/workflows/build.yml`):
+  cada push a `main` cuesta unos 8 minutos, así que se empuja al cerrar un
+  bloque, no por cada cambio. Las máquinas de GitHub no tienen GPU; las
+  pruebas con shaders usan el WARP del paquete Microsoft.Direct3D.WARP
+  (`LARP_WARP_DLL`, ruta completa a su `d3d10warp.dll`).
 - Ejecutar el título requiere archivos del juego, que no están en el repo ni
   deben estarlo (`.larp-root`).
