@@ -98,6 +98,37 @@ fn pending(bias: i32) -> Arc<Pending> {
     Arc::new(Pending::new(vec![shader], Some(GraphicsState::depth_only(bias))))
 }
 
+/// The list's record of the creation of [`pending`]'s pipeline, as the
+/// title's stream gives it: the topology, the depth format and the
+/// rasterizer, each a subobject with its data at +4.
+fn record(bias: i32) -> created::Record {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let rasterizer = D3D12_RASTERIZER_DESC {
+        FillMode: D3D12_FILL_MODE_SOLID,
+        CullMode: D3D12_CULL_MODE_BACK,
+        DepthClipEnable: true.into(),
+        DepthBias: bias,
+        ..Default::default()
+    };
+    // SAFETY: a structure of plain numbers, read as its bytes.
+    let rasterizer = unsafe {
+        std::slice::from_raw_parts((&raw const rasterizer).cast::<u8>(), size_of::<D3D12_RASTERIZER_DESC>())
+    };
+    let depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT.0;
+    let mut record = created::Record::new(true);
+    for (kind, data) in [
+        (14u32, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0.to_le_bytes()[..]),
+        (16, &depth_format.to_le_bytes()[..]),
+        (10, rasterizer),
+    ] {
+        let mut subobject = kind.to_le_bytes().to_vec();
+        subobject.extend_from_slice(data);
+        // SAFETY: a whole subobject of `kind`.
+        unsafe { record.subobject(kind, subobject.as_ptr(), subobject.len()) };
+    }
+    record
+}
+
 /// Waits for the workers to have brought every one of `all` to `there`.
 pub(super) fn settled(all: &[Arc<Pending>], there: impl Fn(&Pending) -> bool, what: &str) {
     let until = Instant::now() + Duration::from_secs(120);
@@ -267,6 +298,60 @@ fn pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_n
     let (wanted, _) = created::drawn_within(&listed, keep_budget());
     assert!(third.iter().all(|p| wanted.contains(p.key())));
     assert!(created::drawn_within(&listed, 0).0.is_empty());
+
+    // The start after every shader was translated again. A blob's name is
+    // the hash of the translation's DXIL, so no entry on disk has the name
+    // of what that start makes: here, the entries are deleted. The list of
+    // creations and the list of variants name pipelines by the title's
+    // hashes and state (`key_of`), so they still name the same ones: the
+    // workers compile the pipeline and its variant at the start, and the
+    // variant's draw neither waits nor makes.
+    let title = pending(BURST + 3);
+    created::note(title.key(), &record(BURST + 3), &title.shaders);
+    queue(&title);
+    settled(std::slice::from_ref(&title), released, "released");
+    drawn_with(&title);
+    let masked_first = drawn_with(&Arc::new(Pending::quad_of(&title)));
+    blobs::save_created();
+    let until = Instant::now() + Duration::from_secs(120);
+    while blobs::queued_writes() > 0 {
+        assert!(Instant::now() < until, "the blobs' writer did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(created::list().iter().any(|l| l.key() == title.key()), "the creation is not listed under its pipeline's key");
+    assert!(created::quads().contains(title.key()));
+    let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    assert!(!entries.is_empty(), "no folder of blob entries to delete");
+    for folder in &entries {
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    // (A start has no pipeline yet.)
+    *SHARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let before = blobs::totals();
+    super::listed();
+    let until = Instant::now() + Duration::from_secs(120);
+    while !LISTED_QUEUED.load(Ordering::Relaxed) {
+        assert!(Instant::now() < until, "the listed pipelines were not queued");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let shader = title.shaders.clone();
+    let again = shared(Pending::new(shader, Some(GraphicsState::depth_only(BURST + 3))));
+    let variant = shared(Pending::quad_of(&again));
+    assert!(!Arc::ptr_eq(&again, &title), "the start was given the earlier run's pipeline");
+    assert!(again.listed.load(Ordering::Relaxed), "the start did not queue the listed creation");
+    assert!(variant.listed.load(Ordering::Relaxed), "the start did not queue the listed creation's variant");
+    assert_eq!(variant.kind_now(), KIND_QUAD_LISTED);
+    settled(&[again.clone(), variant.clone()], |p| p.made.get().is_some(), "made");
+    let after = blobs::totals();
+    assert_eq!(after[0], before[0], "pipelines the start made with a blob, with every entry deleted");
+    assert_eq!(after[1] - before[1], 2, "pipelines the start compiled: the listed creation and its variant");
+    let before = counts();
+    let masked_again = drawn_with(&variant);
+    let asked = counts();
+    assert_eq!(asked[1] - before[1], 1, "the variant's first ask found it made");
+    assert_eq!(asked[2..], before[2..], "the variant's ask waited, or made it");
+    assert_eq!(blobs::totals()[..2], after[..2], "a pipeline was made at the variant's draw");
+    assert_eq!(masked_again, masked_first, "the variant the start made is not the one its first draw made");
 
     say_asks();
     blobs::end();
