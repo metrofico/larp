@@ -40,6 +40,7 @@ toda la ejecución):
 | Línea de tirones con su causa | `LARP_HITCH_MS` (0 la apaga) | compila para Windows; sin prueba de ejecución | que las causas que nombra coincidan con lo que se ve |
 | Línea de tiempos de toda la ejecución | ninguno | prueba unitaria (`runtimes.rs`) | nada |
 | Build y pruebas en GitHub: Linux, dos builds de Windows en paralelo, pruebas de Windows, release al etiquetar `v*` | — | cada push | — |
+| Pruebas que ejecutan shaders traducidos, en GitHub y sin coste: el adaptador por software de Microsoft (paquete Microsoft.Direct3D.WARP 1.0.23, `LARP_WARP_DLL`) sobre Windows Server 2025. Con Windows Server 2022 no alcanza (su D3D12 se queda en shader model 6.5) | `LARP_WARP_DLL` sin definir: se usa el adaptador de Windows | 4 pruebas de `crates/larp-shader/src/emit/buffer_tests.rs` pasan en cada push | — |
 | `tools/check-windows.sh`: comprobar desde Linux que el código de Windows compila | — | usado antes de cada push | — |
 
 No se hizo, y por qué:
@@ -49,6 +50,10 @@ No se hizo, y por qué:
   fuente independiente (LLVM). No se encontró un intérprete público de esta
   generación; los autores de upstream mencionan uno propio que no está en el
   repositorio (`crates/larp-shader/src/emit/by_hash/code.rs`).
+- Las pruebas de `larp-gpu` que necesitan dispositivo siguen marcadas
+  `#[ignore]` y no corren en GitHub: su dispositivo (`crate::host::host()`)
+  no carga `LARP_WARP_DLL`; solo lo hacen las de `larp-shader`. No se sabe
+  qué shader model da el adaptador propio de Windows Server 2025.
 - Título sintético completo: la capa ya se puede manejar sin el juego desde
   sus pruebas (`crate::host::host()`, `crates/larp-gpu/src/list/wait_tests.rs`),
   así que cada fase escribe los escenarios del subsistema que toca en vez de
