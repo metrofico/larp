@@ -158,7 +158,7 @@ fn store() -> Option<&'static Store> {
 /// creations are still read and written. Under Wine with Mesa RADV on
 /// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
 /// the GPU where the same pipelines made anew did not (#732).
-fn blobs_on() -> bool {
+pub(crate) fn blobs_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
@@ -409,6 +409,81 @@ pub(crate) fn last_bytes() -> u64 {
     BLOB_BYTES.get()
 }
 
+/// What the makings of pipelines on this thread found and took since they
+/// were last taken ([`take_parts`]): what the entry of the last one was
+/// ([`HOWS`]), and the microseconds of each part ([`PARTS_NAMED`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Parts {
+    pub(crate) how: usize,
+    pub(crate) us: [u64; PARTS_NAMED.len()],
+}
+
+/// What [`pipeline`] had for a pipeline, as [`Parts::how`] numbers it: it
+/// was not asked (the pipeline was there already, is left out or has no
+/// translation); its blob was on disk and the host took it; its blob was
+/// still in the writer's queue and the host took it; no entry; the host
+/// refused the blob; the entry was damaged. The last three are compiled.
+pub(crate) const HOWS: [&str; 6] = [
+    "with no creation by the host",
+    "loaded with the blob of an entry on disk",
+    "loaded with a blob still in the writer's queue",
+    "compiled, no entry on disk",
+    "compiled, the host refused the blob",
+    "compiled, the entry damaged",
+];
+const HOW_DISK: usize = 1;
+const HOW_QUEUED: usize = 2;
+const HOW_ABSENT: usize = 3;
+const HOW_REFUSED: usize = 4;
+const HOW_DAMAGED: usize = 5;
+
+/// The parts of a making that are timed: the calls into the system and the
+/// host. What a making took beyond them is ours (the bindings' plan, the
+/// names' hashes).
+pub(crate) const PARTS_NAMED: [&str; 5] =
+    ["reading entries", "the host's creation calls", "GetCachedBlob", "root signatures", "translations"];
+const PART_READ: usize = 0;
+const PART_CREATE: usize = 1;
+const PART_GET_BLOB: usize = 2;
+pub(crate) const PART_ROOT: usize = 3;
+pub(crate) const PART_TRANSLATION: usize = 4;
+
+thread_local! {
+    static PARTS: std::cell::Cell<Parts> = const { std::cell::Cell::new(Parts { how: 0, us: [0; PARTS_NAMED.len()] }) };
+}
+
+/// A part of the making under way on this thread took `took`.
+pub(crate) fn part(which: usize, took: Duration) {
+    let mut parts = PARTS.get();
+    parts.us[which] += took.as_micros() as u64;
+    PARTS.set(parts);
+}
+
+fn how(how: usize) {
+    let mut parts = PARTS.get();
+    parts.how = how;
+    PARTS.set(parts);
+}
+
+/// The parts of this thread's makings since the last call.
+pub(crate) fn take_parts() -> Parts {
+    PARTS.take()
+}
+
+/// The blobs the host refused since the start, by result code.
+pub(crate) fn refused_by_code() -> String {
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let n: u64 = refused.values().sum();
+    let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
+    if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
+}
+
+/// Since the start, on every thread: pipelines created with their blob,
+/// and without one; the entries in the writer's queue now.
+pub(crate) fn totals() -> [u64; 3] {
+    [COUNTS.with_blob.iter().map(Timed::n).sum(), COUNTS.without.iter().map(Timed::n).sum(), COUNTS.queue.load(Relaxed)]
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// graphics or mesh pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
@@ -442,6 +517,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+        how(HOW_QUEUED);
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
@@ -460,6 +536,12 @@ fn read(store: &Store, name: &str) -> Found {
         }
     };
     COUNTS.read.add(began.elapsed());
+    part(PART_READ, began.elapsed());
+    how(match found {
+        Found::Blob(_) => HOW_DISK,
+        Found::Absent => HOW_ABSENT,
+        Found::Damaged => HOW_DAMAGED,
+    });
     found
 }
 
@@ -567,6 +649,7 @@ fn pipeline_in<T>(
     BLOB_BYTES.set(0);
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    how(HOW_ABSENT);
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
@@ -574,6 +657,7 @@ fn pipeline_in<T>(
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            part(PART_CREATE, created.elapsed());
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -590,6 +674,7 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    how(HOW_REFUSED);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -620,8 +705,10 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
+    part(PART_CREATE, created.elapsed());
+    let pso = pso?;
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
@@ -637,6 +724,7 @@ fn pipeline_in<T>(
     let blob = cached_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    part(PART_GET_BLOB, asked.elapsed());
     match blob {
         Ok(blob) if !blob.is_empty() => {
             BLOB_BYTES.set(blob.len() as u64);
@@ -814,12 +902,7 @@ pub(crate) fn end() {
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {
-    let refused = {
-        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-        let n: u64 = refused.values().sum();
-        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
-        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
-    };
+    let refused = refused_by_code();
     let by_kind = |timed: &[Timed; 3]| {
         KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
     };

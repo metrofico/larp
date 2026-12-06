@@ -32,6 +32,16 @@
 //! run's first, as many as their blobs fit in the budget, so what is kept
 //! with no draw asking is bounded by it and not the whole set.
 //!
+//! A released graphics pipeline is made again ahead of its first draw
+//! where one can be expected ([`predict`], `LARP_PIPELINE_AHEAD`): by a
+//! worker, kept until the draw asks or the room for such is needed for a
+//! later one ([`pool_in`]). The title says which pipeline a draw uses only
+//! as it records that draw, on the thread that then stands for the making
+//! (one run: 1,632 first asks in 5 minutes of play, 67.7 s of its threads'
+//! time, 41 ms each; runs of them on one thread held a frame 0.6 to 4.4 s).
+//! What it says earlier is its creations: the first ask for one pipeline
+//! has the workers make those created next to it and those of its shaders.
+//!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
@@ -39,7 +49,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -80,6 +90,16 @@ pub(crate) struct Pending {
     blob_bytes: AtomicU64,
     /// It is in the list of those drawn with ([`Pending::note_drawn`]).
     drawn_noted: AtomicBool,
+    /// Where it stands among the listed creations and among this run's
+    /// ([`placed`]; `u32::MAX`: not there).
+    order: [AtomicU32; 2],
+    /// What had it made ahead last ([`predict`]): 0 nothing, else 1 + the
+    /// number in [`BY`].
+    ahead_by: AtomicU8,
+    /// Made ahead and asked for by nothing yet, with its blob's bytes: one
+    /// of [`Queue::pool`], and `pooled` says so. Under the queue's lock.
+    ahead_made: Mutex<Option<(HostPipeline, u64)>>,
+    pooled: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -106,6 +126,10 @@ impl Pending {
             wanted: AtomicBool::new(false),
             blob_bytes: AtomicU64::new(0),
             drawn_noted: AtomicBool::new(false),
+            order: [const { AtomicU32::new(u32::MAX) }; 2],
+            ahead_by: AtomicU8::new(0),
+            ahead_made: Mutex::new(None),
+            pooled: AtomicBool::new(false),
         }
     }
 
@@ -128,6 +152,10 @@ impl Pending {
             wanted: AtomicBool::new(false),
             blob_bytes: AtomicU64::new(0),
             drawn_noted: AtomicBool::new(false),
+            order: [const { AtomicU32::new(u32::MAX) }; 2],
+            ahead_by: AtomicU8::new(0),
+            ahead_made: Mutex::new(None),
+            pooled: AtomicBool::new(false),
         }
     }
 
@@ -144,7 +172,11 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    ///
+    /// With `ahead` (a worker, for [`predict`]) it is made though nothing
+    /// has asked, and then kept aside for the draw to come ([`pool_in`]),
+    /// released for it as before.
+    fn make(self: &Arc<Self>, ahead: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -175,7 +207,8 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes()
+        let warming = !ahead
+            && !self.computes()
             && self.asked.load(Ordering::Relaxed) == u64::MAX
             && !self.wanted.load(Ordering::Relaxed);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -201,16 +234,25 @@ impl Pending {
         let blob_bytes = super::blobs::last_bytes();
         let compute = made.is_some() && self.computes();
         let mut for_earlier = false;
+        // Those made ahead that its keeping has released: let go once the
+        // queue's lock is.
+        let mut over = Vec::new();
+        let mut aside = false;
         let keep = made.is_none() || compute || {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             for_earlier = !asked && self.wanted.load(Ordering::Relaxed);
             if !asked && !for_earlier {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                if ahead && let Some(host) = made.take() {
+                    aside = true;
+                    over = pool_in(&mut queue, self, host, blob_bytes);
+                }
             }
             asked || for_earlier
         };
+        drop(over);
         if keep {
             let kept = match (compute, for_earlier) {
                 (true, _) => &KEPT_COMPUTE,
@@ -224,7 +266,7 @@ impl Pending {
             self.blob_bytes.store(blob_bytes, Ordering::Relaxed);
             let _ = self.made.set(made);
             self.note_drawn();
-        } else {
+        } else if !aside {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
@@ -243,6 +285,17 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Whether it is as a start leaves a graphics pipeline no draw has
+    /// asked for: made once and released, its blob on disk, and neither
+    /// queued nor kept aside since ([`predict`]).
+    fn released_unasked(&self) -> bool {
+        self.warmed.load(Ordering::Relaxed)
+            && self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !self.pooled.load(Ordering::Relaxed)
+            && self.made.get().is_none()
     }
 
     /// Whether it is a compute pipeline.
@@ -393,8 +446,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
     }
+    if p.pooled.load(Ordering::Relaxed) && p.made.get().is_none() {
+        adopt(p);
+    }
     if first && !p.computes() {
         FIRST_ASKS[usize::from(p.made.get().is_some())].fetch_add(1, Ordering::Relaxed);
+        if ahead_on() && !holding_input() {
+            if p.made.get().is_none()
+                && p.queue_state.load(Ordering::Relaxed) == MAKING
+                && let Some(by) = p.ahead_by.load(Ordering::Relaxed).checked_sub(1)
+            {
+                AHEAD_N[usize::from(by)][A_MET].fetch_add(1, Ordering::Relaxed);
+            }
+            predict(p);
+        }
     }
     if p.made.get().is_none() {
         let began = Instant::now();
@@ -442,13 +507,18 @@ static ASK_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// The run's line of what its draws and dispatches found when they asked
 /// for their pipelines, so far: said when the lists are saved and at the
 /// end (`super::blobs`), if it changed. Two runs of the same scene with
-/// `LARP_PIPELINE_KEEP_MB` at 0 and not are compared by it.
+/// `LARP_PIPELINE_KEEP_MB` at 0 and not are compared by it, and with
+/// `LARP_PIPELINE_AHEAD` at 0 and not; the lines after it say where the
+/// makings left to the title's threads went ([`say_made_here`]) and what
+/// the making ahead found ([`say_ahead`]).
 pub(crate) fn say_asks() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    static SAID: Mutex<[u64; 5]> = Mutex::new([0; 5]);
     let now = [
         FIRST_ASKS[0].load(Ordering::Relaxed),
         FIRST_ASKS[1].load(Ordering::Relaxed),
         ASK_WAITS[0].load(Ordering::Relaxed),
+        HERE_IN_PLAY.iter().map(|n| n[0].load(Ordering::Relaxed)).sum(),
+        AHEAD_N.iter().map(|n| n[A_MADE].load(Ordering::Relaxed) + n[A_LET_GO].load(Ordering::Relaxed)).sum(),
     ];
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,6 +540,10 @@ pub(crate) fn say_asks() {
         KEPT_EARLIER[1].load(Ordering::Relaxed) >> 20,
         keep_budget() >> 20,
     );
+    say_made_here();
+    if ahead_on() {
+        say_ahead();
+    }
 }
 
 /// What the blobs of the graphics pipelines kept from the start for the
@@ -509,6 +583,352 @@ fn want(p: &Arc<Pending>) {
     if again && super::skipped_shader(&p.shaders).is_none() {
         start(p, QUEUED);
     }
+}
+
+/// Whether released graphics pipelines are made ahead of their first draw
+/// ([`predict`]): `LARP_PIPELINE_AHEAD`, on unless `0` or `off`, and off
+/// where nothing is kept ([`keep_budget`] 0: what is made ahead is kept
+/// within that budget) and where no blobs are (`LARP_PIPELINE_BLOBS=0`:
+/// each made ahead would be a compile, tenths of a second to seconds of a
+/// worker, for a guess). Off, no pipeline is placed, expected or made
+/// ahead: a released one is made by the thread whose draw asks, as before.
+fn ahead_on() -> bool {
+    #[cfg(test)]
+    match AHEAD_IN_TEST.load(Ordering::Relaxed) {
+        0 => {}
+        set => return set == 2,
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = keep_budget() != 0
+            && super::blobs::blobs_on()
+            && parse_ahead(std::env::var("LARP_PIPELINE_AHEAD").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: released graphics pipelines are made ahead of their first draw by the workers \
+             (LARP_PIPELINE_AHEAD; not with LARP_PIPELINE_KEEP_MB=0 or LARP_PIPELINE_BLOBS=0)"
+        );
+        on
+    })
+}
+
+fn parse_ahead(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// A test's word in place of the switch (1 off, 2 on).
+#[cfg(test)]
+static AHEAD_IN_TEST: AtomicU8 = AtomicU8::new(0);
+
+/// What those made ahead and not asked for yet may count as together, in
+/// bytes ([`ahead_room`]); `u64::MAX` until a start's list has said what it
+/// took ([`listed`]).
+static AHEAD_ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// What the pipelines made ahead and asked for by nothing yet may hold
+/// together, in bytes of their blobs: what the list of earlier runs' draws
+/// left of [`keep_budget`], so the two kinds kept with no draw of this run
+/// asking are within that one budget together. The list is given seven
+/// eighths at most ([`listed`]), so this is never under an eighth: 64 MB of
+/// the 512, some 500 pipelines of 123 KB, more than ten first asks' worth
+/// ([`NEAR`], [`FAMILY_MOST`]).
+fn ahead_room() -> u64 {
+    match AHEAD_ROOM.load(Ordering::Relaxed) {
+        u64::MAX => keep_budget(),
+        room => room,
+    }
+}
+
+/// The predictors, as the counts and [`Pending::ahead_by`] number them.
+const BY: [&str; 2] = ["created next to one asked for", "sharing a shader with one asked for"];
+const BY_ORDER: usize = 0;
+const BY_SHADER: usize = 1;
+
+/// How far on each side of a pipeline in the title's order of creation
+/// those made ahead with it lie. The title creates every permutation of a
+/// material (`super::created`): what it creates one after another is
+/// expected to be one material's passes and states. Not measured with the
+/// title: [`say_ahead`]'s counts are what to set it by.
+const NEAR: usize = 4;
+
+/// The most pipelines of one shader for them to be made ahead when one is
+/// asked for: a shader of more (a depth-only pixel program, a mesh program
+/// of every material) says nothing of which comes next.
+const FAMILY_MOST: usize = 12;
+
+/// The most waiting to be made ahead at once: past it none is queued, the
+/// draws they were expected for would come before the workers do.
+const AHEAD_WAITING_MOST: usize = 64;
+
+/// A predictor is passed over once this many of its pipelines were let go
+/// unasked and fewer than one in [`USELESS_ONE_IN`] of those it had made
+/// were asked for: the workers' time and the reads of the blobs are for
+/// nothing then.
+const USELESS_FROM: u64 = 512;
+const USELESS_ONE_IN: u64 = 8;
+
+/// Per predictor ([`BY`]): pipelines queued to be made ahead; made by a
+/// worker and kept aside; first asks that found theirs kept aside; first
+/// asks that found a worker making theirs; those let go unasked for the
+/// room ([`pool_in`]), and their bytes.
+static AHEAD_N: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+const A_QUEUED: usize = 0;
+const A_MADE: usize = 1;
+const A_HIT: usize = 2;
+const A_MET: usize = 3;
+const A_LET_GO: usize = 4;
+const A_LET_GO_BYTES: usize = 5;
+/// Pipelines expected and not queued, the workers had [`AHEAD_WAITING_MOST`] waiting.
+static AHEAD_NOT_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// The graphics pipelines by where the title creates them and by their
+/// shaders, for [`predict`]: the listed creations of earlier runs in the
+/// list's order and this run's in theirs, and those of each shader (by its
+/// container's hash).
+#[derive(Default)]
+struct Kin {
+    order: [Vec<Arc<Pending>>; 2],
+    by_shader: HashMap<u64, Vec<Arc<Pending>>>,
+}
+
+static KIN: Mutex<Option<Kin>> = Mutex::new(None);
+
+/// `p` is the next of the listed creations (`which` 0) or of this run's
+/// (1): where [`predict`] finds it and its neighbours.
+fn placed(p: &Arc<Pending>, which: usize) {
+    if p.graphics.is_none() || !ahead_on() {
+        return;
+    }
+    let mut kin = KIN.lock().unwrap_or_else(|e| e.into_inner());
+    let kin = kin.get_or_insert_with(Kin::default);
+    if p.order[which].load(Ordering::Relaxed) != u32::MAX {
+        return;
+    }
+    if p.order[1 - which].load(Ordering::Relaxed) == u32::MAX {
+        for key in p.shaders.iter().filter_map(|s| u64::from_str_radix(&s.hash, 16).ok()) {
+            kin.by_shader.entry(key).or_default().push(p.clone());
+        }
+    }
+    p.order[which].store(kin.order[which].len() as u32, Ordering::Relaxed);
+    kin.order[which].push(p.clone());
+}
+
+/// Whether `by` is still asked ([`USELESS_FROM`]); said once when not.
+fn predicts(by: usize) -> bool {
+    let n = |i: usize| AHEAD_N[by][i].load(Ordering::Relaxed);
+    let (let_go, asked) = (n(A_LET_GO), n(A_HIT) + n(A_MET));
+    if let_go < USELESS_FROM || asked * USELESS_ONE_IN >= n(A_MADE) {
+        return true;
+    }
+    static SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    if !SAID[by].swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "pipelines made ahead: no more of those {}: of {} made, {} were asked for and {} let go unasked",
+            BY[by],
+            n(A_MADE),
+            asked,
+            let_go,
+        );
+    }
+    false
+}
+
+/// A draw first asked for the graphics pipeline `p`: the released
+/// pipelines the next draws are expected to ask for are queued for the
+/// workers, behind those asked for and ahead of all else, to be made and
+/// kept aside ([`pool_in`]).
+///
+/// What the title says before a draw is little. It binds a pipeline as it
+/// records the draw with it, on the same thread, so a list's pipelines are
+/// not known before the thread stands at each in turn; and it never says
+/// which of its creations a place draws with (`super::created`). Its
+/// creations themselves are what there is: every permutation of a
+/// material, one after another. So two predictors, each counted on its own
+/// ([`say_ahead`]): those created within [`NEAR`] of `p`, and those that
+/// share a shader with `p` where the shader has [`FAMILY_MOST`] at most.
+/// Neither is measured with the title; a predictor whose pipelines go
+/// unasked is passed over ([`predicts`]).
+///
+/// The workers are below the title's threads' priority in play, and as
+/// many as outside the hold ([`worker_count`]); 30 pipelines at most are
+/// queued for one ask, and none past [`AHEAD_WAITING_MOST`] waiting.
+fn predict(p: &Arc<Pending>) {
+    let mut picked: Vec<(Arc<Pending>, usize)> = Vec::new();
+    {
+        let kin = KIN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(kin) = kin.as_ref() else { return };
+        let mut pick = |q: &Arc<Pending>, by: usize| {
+            if !Arc::ptr_eq(q, p) && q.released_unasked() && !picked.iter().any(|(had, _)| Arc::ptr_eq(had, q)) {
+                picked.push((q.clone(), by));
+            }
+        };
+        // Where this run's creations have it, else the list's.
+        let at = [1, 0].into_iter().find_map(|which| {
+            let at = p.order[which].load(Ordering::Relaxed);
+            (at != u32::MAX).then_some((&kin.order[which], at as usize))
+        });
+        if let Some((order, at)) = at
+            && predicts(BY_ORDER)
+        {
+            for q in &order[at.saturating_sub(NEAR)..(at + NEAR + 1).min(order.len())] {
+                pick(q, BY_ORDER);
+            }
+        }
+        if predicts(BY_SHADER) {
+            for key in p.shaders.iter().filter_map(|s| u64::from_str_radix(&s.hash, 16).ok()) {
+                if let Some(family) = kin.by_shader.get(&key)
+                    && family.len() <= FAMILY_MOST
+                {
+                    family.iter().for_each(|q| pick(q, BY_SHADER));
+                }
+            }
+        }
+    }
+    if picked.is_empty() || !workers() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    for (q, by) in picked {
+        // (Under the lock now: an ask or another's expecting it came first.)
+        if !q.released_unasked() {
+            continue;
+        }
+        if queue.ahead.len() >= AHEAD_WAITING_MOST {
+            AHEAD_NOT_QUEUED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        q.ahead_by.store(by as u8 + 1, Ordering::Relaxed);
+        q.queue_state.store(AHEAD, Ordering::Relaxed);
+        queue.ahead.push_back(q);
+        AHEAD_N[by][A_QUEUED].fetch_add(1, Ordering::Relaxed);
+        AVAILABLE.notify_one();
+    }
+}
+
+/// Keeps `host`, made ahead for `p` with nothing asking yet, aside for the
+/// draw to come ([`adopt`]), and returns those so kept longest that are let
+/// go for it, for the caller to release outside the queue's lock: what is
+/// kept aside stays within [`ahead_room`], `host` itself included.
+///
+/// One let go stands as released again: its first draw makes it, as it
+/// would have, or it is expected again and made ahead again.
+fn pool_in(queue: &mut Queue, p: &Arc<Pending>, host: HostPipeline, blob_bytes: u64) -> Vec<HostPipeline> {
+    let by = usize::from(p.ahead_by.load(Ordering::Relaxed).saturating_sub(1));
+    *p.ahead_made.lock().unwrap_or_else(|e| e.into_inner()) = Some((host, blob_bytes));
+    p.pooled.store(true, Ordering::Relaxed);
+    queue.pool.push_back(p.clone());
+    queue.pool_bytes += super::created::counted(blob_bytes);
+    AHEAD_N[by][A_MADE].fetch_add(1, Ordering::Relaxed);
+    let room = ahead_room();
+    let mut over = Vec::new();
+    while queue.pool_bytes > room
+        && let Some(oldest) = queue.pool.pop_front()
+    {
+        let Some((host, blob_bytes)) = oldest.ahead_made.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        oldest.pooled.store(false, Ordering::Relaxed);
+        let counted = super::created::counted(blob_bytes);
+        queue.pool_bytes = queue.pool_bytes.saturating_sub(counted);
+        let by = usize::from(oldest.ahead_by.load(Ordering::Relaxed).saturating_sub(1));
+        AHEAD_N[by][A_LET_GO].fetch_add(1, Ordering::Relaxed);
+        AHEAD_N[by][A_LET_GO_BYTES].fetch_add(counted, Ordering::Relaxed);
+        over.push(host);
+    }
+    over
+}
+
+/// A draw asks for `p`, which was made ahead and kept aside ([`pool_in`]):
+/// it is `p`'s host pipeline from now on, kept as one a draw's ask had made.
+fn adopt(p: &Arc<Pending>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    adopt_in(&mut queue, p);
+}
+
+/// [`adopt`], under the queue's lock.
+fn adopt_in(queue: &mut Queue, p: &Arc<Pending>) {
+    let Some((host, blob_bytes)) = p.ahead_made.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    p.pooled.store(false, Ordering::Relaxed);
+    queue.pool.retain(|q| !Arc::ptr_eq(q, p));
+    queue.pool_bytes = queue.pool_bytes.saturating_sub(super::created::counted(blob_bytes));
+    p.blob_bytes.store(blob_bytes, Ordering::Relaxed);
+    if p.made.set(Some(host)).is_ok() {
+        KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+        let by = usize::from(p.ahead_by.load(Ordering::Relaxed).saturating_sub(1));
+        AHEAD_N[by][A_HIT].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The run's line of the pipelines made ahead ([`predict`]), so far, and
+/// of the makings left to the title's threads in play: said with
+/// [`say_asks`].
+fn say_ahead() {
+    let (kept, kept_bytes) = {
+        let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        (queue.pool.len(), queue.pool_bytes)
+    };
+    let by = |by: usize| {
+        let n = |i: usize| AHEAD_N[by][i].load(Ordering::Relaxed);
+        format!(
+            "{}: queued {}, made by a worker and kept aside {}, of them found by their first ask {}, first asks that \
+             found a worker making theirs {}, let go unasked for the room {} ({} MB)",
+            BY[by],
+            n(A_QUEUED),
+            n(A_MADE),
+            n(A_HIT),
+            n(A_MET),
+            n(A_LET_GO),
+            n(A_LET_GO_BYTES) >> 20,
+        )
+    };
+    tracing::info!(
+        "pipelines made ahead of their first draw this run (LARP_PIPELINE_AHEAD), by why they were expected:\n  {}\n  \
+         {}\n  kept aside unasked now {} ({} MB of blobs, room {} MB); expected and not queued, the workers had {} \
+         waiting: {}",
+        by(BY_ORDER),
+        by(BY_SHADER),
+        kept,
+        kept_bytes >> 20,
+        ahead_room() >> 20,
+        AHEAD_WAITING_MOST,
+        AHEAD_NOT_QUEUED.load(Ordering::Relaxed),
+    );
+}
+
+/// The run's line of the pipelines the title's threads made themselves in
+/// play ([`make_here`]), so far: by what the blobs had for them, and where
+/// their time went. Said with [`say_asks`].
+fn say_made_here() {
+    let ms = |us: &AtomicU64| us.load(Ordering::Relaxed) as f64 / 1e3;
+    let by_how: Vec<String> = super::blobs::HOWS
+        .iter()
+        .zip(&HERE_IN_PLAY)
+        .map(|(how, n)| {
+            format!("{how} {} in {:.1} ms, longest {:.1} ms", n[0].load(Ordering::Relaxed), ms(&n[1]), ms(&n[2]))
+        })
+        .collect();
+    let all: f64 = HERE_IN_PLAY.iter().map(|n| ms(&n[1])).sum();
+    let timed: f64 = HERE_PARTS.iter().map(ms).sum();
+    let parts: Vec<String> =
+        super::blobs::PARTS_NAMED.iter().zip(&HERE_PARTS).map(|(part, us)| format!("{part} {:.1} ms", ms(us))).collect();
+    let [with_blob, without, queued] = super::blobs::totals();
+    tracing::info!(
+        "pipelines made by the title's threads in play, where a draw or dispatch stood for the making, this run:\n  \
+         {};\n  {};\n  {}\n  of their {:.1} ms: {}, the rest {:.1} ms\n  since the start, on every thread: created \
+         with a blob {}, without one {}, blobs the host refused by result code {}; blobs in the writer's queue now {}",
+        by_how[..2].join("; "),
+        by_how[2..4].join("; "),
+        by_how[4..].join("; "),
+        all,
+        parts.join(", "),
+        (all - timed).max(0.0),
+        with_blob,
+        without,
+        super::blobs::refused_by_code(),
+        queued,
+    );
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -888,9 +1308,22 @@ fn claim(p: &Pending) -> bool {
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
-fn make_here(p: &Pending) {
+fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    let _ = super::blobs::take_parts();
+    let began = Instant::now();
+    p.make(false);
+    let took = began.elapsed().as_micros() as u64;
+    let parts = super::blobs::take_parts();
+    if !holding_input() {
+        let how = &HERE_IN_PLAY[parts.how.min(super::blobs::HOWS.len() - 1)];
+        how[0].fetch_add(1, Ordering::Relaxed);
+        how[1].fetch_add(took, Ordering::Relaxed);
+        how[2].fetch_max(took, Ordering::Relaxed);
+        for (sum, us) in HERE_PARTS.iter().zip(parts.us) {
+            sum.fetch_add(us, Ordering::Relaxed);
+        }
+    }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -898,6 +1331,14 @@ fn make_here(p: &Pending) {
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones made once the title had its input, by what the blobs
+/// had for them (`super::blobs::HOWS`): how many, their microseconds and
+/// the longest; and the microseconds of their timed parts
+/// (`super::blobs::PARTS_NAMED`).
+static HERE_IN_PLAY: [[AtomicU64; 3]; super::blobs::HOWS.len()] =
+    [const { [const { AtomicU64::new(0) }; 3] }; super::blobs::HOWS.len()];
+static HERE_PARTS: [AtomicU64; super::blobs::PARTS_NAMED.len()] =
+    [const { AtomicU64::new(0) }; super::blobs::PARTS_NAMED.len()];
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
@@ -1037,6 +1478,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    placed(&p, 1);
     queue(&p);
     p
 }
@@ -1063,7 +1505,13 @@ fn listed() {
         // Those the draws of earlier runs asked for, the last run's first,
         // as many as fit ([`keep_budget`]).
         let drawn = if keep_budget() == 0 { Vec::new() } else { super::created::drawn() };
-        let (wanted, wanted_bytes) = super::created::drawn_within(&drawn, keep_budget());
+        // (Those made ahead in play have what the list leaves, and an
+        // eighth at the least: [`ahead_room`].)
+        let for_list = if ahead_on() { keep_budget() - keep_budget() / 8 } else { keep_budget() };
+        let (wanted, wanted_bytes) = super::created::drawn_within(&drawn, for_list);
+        if ahead_on() {
+            AHEAD_ROOM.store(keep_budget() - wanted_bytes, Ordering::Relaxed);
+        }
         let [mut queued, mut variants, mut without_shader, mut kept] = [0u64; 4];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1076,6 +1524,7 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            placed(&p, 0);
             if wanted.contains(p.key()) {
                 want(&p);
                 kept += 1;
@@ -1093,14 +1542,19 @@ fn listed() {
             }
         }
         if keep_budget() != 0 {
+            let drawn_bytes: u64 = drawn.iter().map(|(_, bytes)| super::created::counted(*bytes)).sum();
             tracing::info!(
                 "pipelines: of {} graphics pipelines the draws of earlier runs asked for, {} are made now and kept \
-                 for this run's ({} MB of blobs within LARP_PIPELINE_KEEP_MB {}; {} of them among the listed creations)",
+                 for this run's ({} MB of blobs within the list's {} MB of LARP_PIPELINE_KEEP_MB {}; {} of them \
+                 among the listed creations); the other {} did not fit, {} MB of blobs",
                 drawn.len(),
                 wanted.len(),
                 wanted_bytes >> 20,
+                for_list >> 20,
                 keep_budget() >> 20,
                 kept,
+                drawn.len() - wanted.len(),
+                drawn_bytes.saturating_sub(wanted_bytes) >> 20,
             );
         }
         tracing::info!(
@@ -1318,7 +1772,7 @@ fn run_with_frame_budget(
     );
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1348,9 +1802,12 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Released, and expected to be asked for soon ([`predict`]): ahead of the
+/// queued, behind those asked for.
+const AHEAD: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
@@ -1360,6 +1817,14 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Those to make ahead ([`predict`]), not counted among the waiting
+    /// ([`WAITING`]: nothing waits for them, and the title's watchdog and
+    /// the progress across the picture are not theirs).
+    ahead: VecDeque<Arc<Pending>>,
+    /// Those made ahead and asked for by nothing yet, the oldest first,
+    /// and the bytes they count as together ([`pool_in`]).
+    pool: VecDeque<Arc<Pending>>,
+    pool_bytes: u64,
 }
 
 impl Queue {
@@ -1368,11 +1833,15 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            ahead: VecDeque::new(),
+            pool: VecDeque::new(),
+            pool_bytes: 0,
         }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
-    /// Returns whether it is new to the queue, or `None` if nothing changed.
+    /// Returns whether it is new among the waiting ([`WAITING`]), or `None`
+    /// if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
@@ -1386,13 +1855,25 @@ impl Queue {
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        Some(prev == NOT_QUEUED || prev == AHEAD)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    /// The next to make, and whether it is one made ahead, which is not
+    /// among the waiting.
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        // One to make ahead can have been asked for since.
+        let (requested, ahead) = match requested {
+            Some(p) => (Some(p), false),
+            None => {
+                let p = std::iter::from_fn(|| self.ahead.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == AHEAD);
+                let ahead = p.is_some();
+                (p, ahead)
+            }
+        };
         // A queued entry can have been asked for since, and claimed.
         let p = requested
             .or_else(|| {
@@ -1404,7 +1885,7 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, ahead))
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1420,11 +1901,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(false);
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if priority == REQUESTED && p.pooled.load(Ordering::Relaxed) {
+        // A worker kept it aside between the ask and here ([`pool_in`]).
+        adopt_in(&mut queue, p);
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -1433,7 +1919,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop() {
@@ -1575,7 +2061,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, ahead) = next();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
@@ -1592,12 +2078,14 @@ fn workers() -> bool {
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        p.make(ahead);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        if !ahead {
+                            finished();
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -1747,6 +2235,10 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 mod kept_tests;
 
 #[cfg(test)]
+#[path = "make/ahead_tests.rs"]
+mod ahead_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1802,7 +2294,7 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
-        std::iter::from_fn(|| queue.pop()).map(|p| p.shaders[0].hash.clone()).collect()
+        std::iter::from_fn(|| queue.pop()).map(|(p, _)| p.shaders[0].hash.clone()).collect()
     }
 
     #[test]
@@ -1818,6 +2310,33 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn queue_makes_those_expected_after_the_asked_and_an_ask_takes_one_over() {
+        let mut queue = Queue::new();
+        let [v1, v2, v3, c1] =
+            [pending("vertex", "v1"), pending("vertex", "v2"), pending("vertex", "v3"), pending("compute", "c1")];
+        queue.push(&v1, QUEUED);
+        queue.push(&c1, QUEUED);
+        for p in [&v2, &v3] {
+            p.queue_state.store(AHEAD, Ordering::Relaxed);
+            queue.ahead.push_back(p.clone());
+        }
+        // An ask for one to make ahead counts it among the waiting, as new.
+        assert_eq!(queue.push(&v3, REQUESTED), Some(true));
+        let order: Vec<(String, bool)> =
+            std::iter::from_fn(|| queue.pop()).map(|(p, ahead)| (p.shaders[0].hash.clone(), ahead)).collect();
+        let named = |name: &str, ahead: bool| (name.to_owned(), ahead);
+        assert_eq!(order, [named("v3", false), named("v2", true), named("c1", false), named("v1", false)]);
+    }
+
+    #[test]
+    fn the_making_ahead_is_on_unless_set_to_0_or_off() {
+        assert!(parse_ahead(None));
+        assert!(parse_ahead(Some("1")));
+        assert!(!parse_ahead(Some(" 0 ")));
+        assert!(!parse_ahead(Some("OFF")));
     }
 
     #[test]

@@ -16,7 +16,7 @@ fn write_qword(bytes: &mut [u8], at: usize, value: u64) {
 
 /// A console container with a vertex program of `code` and one output, the
 /// position: as `larp-shader/tests/page_boundaries` builds its compute one.
-fn vertex_container(code: &[u32], vgprs: u16) -> Vec<u8> {
+pub(super) fn vertex_container(code: &[u32], vgprs: u16) -> Vec<u8> {
     const RECORD: usize = 0x68;
     const STAGE_DATA: usize = RECORD + 0x54;
     const CODE: usize = STAGE_DATA + 0x18c;
@@ -99,13 +99,13 @@ fn pending(bias: i32) -> Arc<Pending> {
 }
 
 /// Waits for the workers to have brought every one of `all` to `there`.
-fn settled(all: &[Arc<Pending>], there: impl Fn(&Pending) -> bool, what: &str) {
+pub(super) fn settled(all: &[Arc<Pending>], there: impl Fn(&Pending) -> bool, what: &str) {
     let until = Instant::now() + Duration::from_secs(120);
     while let Some(p) = all.iter().find(|p| !there(p)) {
         assert!(
             Instant::now() < until,
-            "the workers did not leave every pipeline {what}: one is {} (0 not queued, 1 queued, 2 asked for, 3 being \
-             made), made and released {}, kept {:?}",
+            "the workers did not leave every pipeline {what}: one is {} (0 not queued, 1 queued, 2 to make ahead, 3 asked \
+             for, 4 being made), made and released {}, kept {:?}",
             p.queue_state.load(Ordering::Relaxed),
             p.warmed.load(Ordering::Relaxed),
             p.made.get().map(Option::is_some),
@@ -116,12 +116,12 @@ fn settled(all: &[Arc<Pending>], there: impl Fn(&Pending) -> bool, what: &str) {
 
 /// Made and released, or passed over for its blob: what a start leaves of
 /// a graphics pipeline nothing asks for.
-fn released(p: &Pending) -> bool {
+pub(super) fn released(p: &Pending) -> bool {
     p.warmed.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
 }
 
 /// What a draw reads of the pipeline it is given.
-fn given(p: &HostPipeline) -> String {
+pub(super) fn given(p: &HostPipeline) -> String {
     format!(
         "{} {} {} {:#x} {} {} {} {} {:#x} {} [{}]",
         p.compute,
@@ -139,19 +139,19 @@ fn given(p: &HostPipeline) -> String {
 }
 
 /// Asks as a draw does, frame after frame, until the pipeline is there.
-fn drawn_with(p: &Arc<Pending>) -> String {
+pub(super) fn drawn_with(p: &Arc<Pending>) -> String {
     let until = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(made) = ready(p) {
             return given(made);
         }
-        assert!(p.made.get().is_none(), "the host made no pipeline of the fixture's vertex program");
+        assert!(!matches!(p.made.get(), Some(None)), "the host made no pipeline of the fixture's vertex program");
         assert!(Instant::now() < until, "a pipeline a draw asked for was never made");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
-fn counts() -> [u64; 4] {
+pub(super) fn counts() -> [u64; 4] {
     [
         FIRST_ASKS[0].load(Ordering::Relaxed),
         FIRST_ASKS[1].load(Ordering::Relaxed),

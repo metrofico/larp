@@ -456,12 +456,18 @@ pub(crate) fn drawn_within(drawn: &[(String, u64)], budget: u64) -> (HashSet<Str
     let mut kept = HashSet::new();
     let mut sum = 0u64;
     for (key, bytes) in drawn {
-        let bytes = if *bytes == 0 { DRAWN_UNKNOWN } else { *bytes };
+        let bytes = counted(*bytes);
         if sum + bytes <= budget && kept.insert(key.clone()) {
             sum += bytes;
         }
     }
     (kept, sum)
+}
+
+/// What a pipeline kept alive counts as against a budget: its blob's
+/// `bytes`, or [`DRAWN_UNKNOWN`] where they are not known (0).
+pub(crate) fn counted(bytes: u64) -> u64 {
+    if bytes == 0 { DRAWN_UNKNOWN } else { bytes }
 }
 
 /// What a pipeline whose blob's size is not known counts as: the mean of

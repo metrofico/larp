@@ -756,7 +756,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let began = std::time::Instant::now();
+        let root = root_signature(&host.device, &params, &samplers, compute.is_some());
+        super::blobs::part(super::blobs::PART_ROOT, began.elapsed());
+        let (root, root_blob) = match root {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");

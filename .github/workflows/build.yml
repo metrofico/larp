@@ -166,6 +166,15 @@ jobs:
         run: >
           cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
           pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_not_waited_for
+      # As the step above, and for the same reason in a process of its own.
+      - name: Tests on the layer's host device (pipelines made ahead)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          LARP_SHADER_REPLACE: 0
+        run: >
+          cargo test --workspace --lib --no-fail-fast -- --ignored --test-threads=1 --nocapture
+          released_pipelines_made_ahead_are_the_ones_first_draws_make_and_stay_within_their_room
 
   release:
     name: Release
