@@ -49,6 +49,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
 **One step (this fork):** from a clone, `./linux/play.sh` installs what is missing (with `pacman`; other distributions: the lists above), builds, prepares the Proton prefix once, asks once for the game's folder and starts the title. Run it again to play, or after `git pull` to rebuild and play. `./linux/play.sh --no-run` does everything but start the title. The steps below are what it runs.
 
+**Launchers by controller and console (this fork):** `linux/3-Play-SeriesS-KBM.sh`, `3-Play-SeriesX-KBM.sh`, `4-Play-SeriesS-Gamepad-Xbox.sh`, `4-Play-SeriesX-Gamepad-Xbox.sh`, `5-Play-SeriesS-Gamepad-PS.sh` and `5-Play-SeriesX-Gamepad-PS.sh` set what the Windows launchers of the same names set (`docs/launchers/`) and then run `play.sh`.
+
 1. **Cross-compile `larp.exe` and replacement DXIL shaders:**
 
    ```bash
