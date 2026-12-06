@@ -34,6 +34,11 @@ Primera sesión real (RTX 5070 Ti Laptop). Medido:
   orden de 3 minutos de menú, estimado); `LARP_PIPELINE_VARIANTS_AHEAD=0`
   lo evita.
 
+- **Fase 8** (medición, sin cambios de comportamiento): las líneas `frame
+  costs per frame ...` dicen adónde van los 45-55 ms de las escenas
+  cargadas. Comprobadas con pruebas en la tarjeta del usuario, **no con el
+  juego**. Para permitir más de 30 fps: `frame_rate = 60`.
+
 ## Cómo probar un build
 
 1. Instalar la versión FULL de upstream (trae DLSS, FSR, Agility SDK y los
@@ -56,6 +61,9 @@ toda la ejecución):
   espera.
 - `title memory's copies over the run, per frame (...)` y las seis que la
   siguen: lo que cuesta por frame reflejar la memoria del título (fase 2).
+- `frame costs per frame over the run (...)` y `... over the run's frames
+  of 50 ms or longer (...)`, tres líneas cada una: adónde va el tiempo de
+  un frame (fase 8).
 
 ## Fase 0: banco de pruebas y medición
 
