@@ -91,5 +91,17 @@ Prohibido:
   bloque, no por cada cambio. Las máquinas de GitHub no tienen GPU; las
   pruebas con shaders usan el WARP del paquete Microsoft.Direct3D.WARP
   (`LARP_WARP_DLL`, ruta completa a su `d3d10warp.dll`).
+- Ponerse al día con upstream: `tools/sync-upstream.sh` (bash; no cambia el
+  árbol de trabajo ni mezcla nada). Trae `upstream` y dice cuántos commits
+  va `main` por detrás, qué etiquetas faltan, si la actualización obliga a
+  retraducir todos los shaders (la regla de upstream, `docs/releases.md`),
+  en qué archivos se pararía un merge y qué tiene `linux-test` sobre
+  `main`. El merge lo hace después una persona o un agente: los conflictos
+  en `crates/larp-gpu/src/pipeline` son elecciones entre dos
+  comportamientos (`docs/fork.md`, fase 9).
+- La semilla que lleva el build (`crates/larp-core/seed/pipeline-seed.txt`,
+  claves y tamaños) se renueva con `tools/merge-seeds.py` en el PC donde
+  se jugó (`docs/fork.md`, fase 9); su prueba de `larp-core` no deja
+  cometer otra cosa bajo ese nombre.
 - Ejecutar el título requiere archivos del juego, que no están en el repo ni
   deben estarlo (`.larp-root`).

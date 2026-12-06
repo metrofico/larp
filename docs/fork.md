@@ -39,6 +39,16 @@ Primera sesión real (RTX 5070 Ti Laptop). Medido:
   cargadas. Comprobadas con pruebas en la tarjeta del usuario, **no con el
   juego**. Para permitir más de 30 fps: `frame_rate = 60`.
 
+- **Fase 9** (7 dic 2026): `main` lleva upstream `v1.2.0` y lo que vino
+  detrás, más las partes de su rama `linux-test` que solo actúan bajo Wine
+  o en la tarjeta AMD del PC de Linux. **El primer arranque tras
+  actualizar traduce y compila todos los shaders de nuevo, en los dos
+  PCs, y son horas** (upstream lo impone con esa versión: «Shader Cache
+  Impact: FULL»; en Linux se midieron de 2,7 a 5,3 pipelines por segundo
+  para 88.000). El build lleva dentro una lista semilla con lo dibujado en
+  los dos PCs. `tools/sync-upstream.sh` dice cuánto falta para estar al
+  día. La imagen no se ha mirado con este build.
+
 ## Cómo probar un build
 
 1. Instalar la versión FULL de upstream (trae DLSS, FSR, Agility SDK y los
@@ -1351,7 +1361,8 @@ y **no se exportan nunca**; los blobs son del driver y no sirven en otro PC.
   saltan; como mucho 32.768 de cada clase. El arranque sigue.
 
 **No hay ninguna semilla en el repositorio ni en el build.** Distribuir
-una lista es decisión del usuario.
+una lista es decisión del usuario. (Cambió en la fase 9: el usuario
+decidió incluirla y el build lleva una dentro; ver allí.)
 
 ### Qué demuestra la prueba
 
@@ -1846,3 +1857,326 @@ Sin comprobar:
   tick no corre y sale 0.
 - El paso real de `GetThreadTimes` en el PC del usuario.
 - Wine/vkd3d-proton: solo Windows.
+
+## Fase 9: al día con upstream (v1.2.0), lo de Linux que le falta a su `main`, y una semilla dentro del build
+
+El encargo: «unificar con el fork para tener siempre lo último», sin
+perder lo que el fork había ganado. Tres cosas: mezclar upstream, decidir
+qué hacer con su rama `linux-test` (de la que sale su versión de Linux), y
+que la próxima vez cueste poco. Después se añadió una cuarta: incluir una
+lista semilla en el build.
+
+**Nada de esta fase se ha ejecutado con el juego.**
+
+### Qué se mezcló
+
+`main` lleva ahora la punta de `upstream/main`: `v1.2.0` (`05e5f00`) más
+los 9 commits que vinieron detrás, **129 commits** en dos merges (`80ddb3b`,
+127; `f893521`, 2). Se tomó la punta y no la etiqueta porque lo que hay
+después de `v1.2.0` son cuatro notas en los documentos, un arreglo de los
+gatillos (#1617), dos aceleraciones cerradas en sí mismas y con sus
+pruebas (#1587, el barrido de las guardas de `watch.rs`; #1576, la cola de
+vistas liberadas) y dos líneas más para `LARP_CARD_TIMES` (#1613, #1615).
+Ninguno es la primera mitad de algo.
+
+| Conflicto | Qué tenía cada lado | Cómo quedó |
+|---|---|---|
+| `pipeline/make.rs`, `pipeline/created.rs`: la lista `drawn-pipelines.txt` | Upstream hizo suya la idea de la fase 1 (`0ef11a7`, `LARP_KEEP_DRAWN_PIPELINES`) con **el mismo nombre de archivo y otro formato**: una clave por línea, se añade al final, se conservan todos los de la lista pesen lo que pesen, y se deja de conservar si a Windows le quedan menos de 4 GiB de commit. La del fork: clave y bytes del blob, los de la última ejecución primero, dentro de un presupuesto (`LARP_PIPELINE_KEEP_MB`); las fases 5 y 7 reparten ese presupuesto por esos bytes | **Queda la del fork; la de upstream no se tomó** (su lista, su guarda de commit y su prueba del archivo de claves). No es «lo mismo o mejor» por las pruebas del fork: no tiene orden, ni tamaños, ni tope; y dos escritores de un mismo archivo con dos formatos no pueden convivir. Sí se respeta su interruptor: `LARP_KEEP_DRAWN_PIPELINES=0` equivale a `LARP_PIPELINE_KEEP_MB=0` |
+| `pipeline/make.rs`: `Pending::make` | Upstream: `keep_graphics_pipelines` (#915, opcional, para PCs de 64 GB: conserva todos los pipelines gráficos) y dos funciones nuevas (`release_if_unasked`, `needs_blob_only`). Fork: conservar los pedidos por ejecuciones anteriores, las variantes y lo creado por adelantado | Las dos cosas. Con `keep_graphics_pipelines` activo se conserva también lo que el presupuesto soltaría. Las dos funciones son las de upstream; la primera mira además, bajo el cerrojo de la cola, si el pipeline está pedido por ejecuciones anteriores (sin eso se podía soltar uno recién marcado) |
+| `pipeline/make.rs`: `ready()` | Upstream (#1277, `8a945e6`): con `LARP_PIPELINE_WAIT_MS` puesto, una variante de máscara de quad no gasta espera (se dibuja con el pipeline base). Fork: `LARP_PIPELINE_QUAD_WAIT=0`, las cuentas de la fase 6 y 7 | Las dos. El interruptor del fork se pregunta primero y no cambia; lo de upstream solo actúa con su variable puesta |
+| `pipeline/make.rs`: `listed()` | Upstream (#1240): la lista de creaciones se recorre registro a registro (`visit_list`) en vez de cargarla entera. Fork: el plan del arranque (lista, semilla, variantes) | El plan del fork, recorriendo como upstream. Las dos pruebas del fork que leían la lista entera usan `visit_list` |
+| `pipeline/make.rs`: lo demás de upstream | `LARP_PRELOAD` solo con `1/on/true/yes` (#1036, #1438), el último subobjeto sin relleno (#911), el panel de progreso ensanchado | Tomado tal cual |
+| `host.rs` | Upstream: `merge_release_ranges`, y movió la línea de Reflex. Fork: las líneas de la ejecución, los costes de frame, la memoria de la tarjeta, el adaptador de pruebas | Las dos. Los costes de frame toman sus cuentas después de leer la ocupación de la tarjeta; la línea de Reflex queda donde upstream la puso |
+| `watch.rs` (#1587) | Upstream rehízo el barrido de las guardas (`guard_view_locked`, que ya no conoce el rango en bytes). Fork: contadores | La lógica de upstream intacta. La cuenta de guardados y sus bytes pasa a `guard()`, que sí conoce el rango. `watch/journal_tests.rs` no necesitó cambios |
+| `reflex.rs` | Upstream sacó la cuenta del sueño a `slept()`. Fork: lo sumaba a los costes de frame | La suma del fork, dentro de `slept()` |
+| `docs/environment-variables.md` | Filas de los dos | Las de los dos; la de `LARP_KEEP_DRAWN_PIPELINES` dice lo que hace aquí |
+
+Lo que el fork había traído por adelantado: `linux/*` y las tres fuentes
+de `shaders/replace` siguen sin estar en el `main` de upstream (solo en
+`linux-test`), así que no hay duplicados; los dos cherry-picks (`f41cf45`,
+`56d48d4`) ya están en upstream y el merge los reconoció. Lo quitado sigue
+quitado: `LARP_FMA_LEGACY` no existe (`crates/larp-shader/src` es el de
+upstream más lo de abajo), `LARP_TEXTURE_DETILE_GPU_MB` y
+`LARP_PIPELINE_AHEAD` siguen apagados por defecto.
+
+`.github/workflows/build.yml` no cambió: upstream compila los shaders de
+sustitución en paralelo (`LARP_DXC_JOBS`) pero produce lo mismo. Ahora son
+**247 archivos** en `target/shader-replace` (87 fuentes en dos tamaños de
+heap, los 2 `-Od`, 64 `.views` y 7 `.interface`): upstream añadió una
+fuente (`1aa247ed3653b616`), y 247 es lo que trae su versión de Linux.
+
+### La rama `linux-test` de upstream
+
+Su versión de Linux no sale de `main` sino de `linux-test` (`7578ad3`):
+`v1.2.0` más unas 870 líneas en `crates`. Se leyó entera. **Es mixta**: una
+parte solo actúa bajo Wine o según la tarjeta, y otra cambia el
+comportamiento en todos los PCs, también en el de Windows con NVIDIA. Por
+eso **no se mezcló la rama**; se trajo a mano lo primero (commit `250c4be`)
+y lo segundo se dejó fuera.
+
+| Traído de `linux-test` | Qué lo selecciona | Efecto en Windows con NVIDIA |
+|---|---|---|
+| `emit/lower.rs`, `half_sum`: una suma de onda de floats de 16 bits se traduce también donde no todos los carriles corren, **en un host de ondas de 64** (los carriles ausentes cuentan +0, como en la consola). En el PC de Linux (`wave lanes min=32 max=64`) `main` no traducía dos programas de cómputo del título (`a26a38d6...`, `b22a16a1...`: «does not translate ... a wave sum of 16-bit floats where not every lane runs») y **tiraba sus dispatches** | El tamaño de onda del host, al traducir: solo `(None, Some(64))` con programa de onda 64. En un host de ondas de 32 (NVIDIA rechaza `WaveSize(64)`, `lower.rs`) sigue rechazándose como antes | Ninguno. Donde todos los carriles corren, las llamadas al constructor son las de `main` y en su orden (único cambio sobre el texto de `linux-test`: sus tres constantes se crean antes solo en el camino nuevo), así que un módulo que ya traducía tiene los mismos bytes. Comprobado: las 745 traducciones de la prueba `dxil_spirv` (1.490 contenedores) salen idénticas byte a byte con y sin el cambio |
+| `sparse.rs`: `LARP_WINE_NO_SPARSE` activo por defecto bajo Wine solo si la tarjeta **no** es AMD (el fallo que rodea es del driver de NVIDIA). En el PC de Linux salía el aviso `no reserved buffers (NVIDIA GPU VA mapping crash under Wine)` con una AMD | Wine y el fabricante del adaptador | Ninguno (no es Wine) |
+| `watch.rs`: `LARP_GUARD_HOT` sin definir bajo Wine deja un bloque caliente 1,75 frames (20 a 200 ms) en vez de 20 ms fijos | Wine | Ninguno: fuera de Wine sigue apagado |
+| `make.rs`: el prepass de cristal rompible se deja fuera en AMD solo en Windows nativo (el fallo es de `amdxc64`), no bajo Wine | Wine y el fabricante | Ninguno |
+| `larp-hle/settings.rs`: `LARP_UPSCALER_SCALE` admite el nombre de una opción (`balanced`). `linux/run.sh` lo pone así y el exe de `main` decía `is not a value this option takes` | La variable | Ninguno si no se pone con un nombre |
+| El consejero de arranque no se ejecuta bajo Wine; `rt.rs` nombra `d3dcompiler_47` si un pase propio no compila ahí | Wine | Ninguno |
+
+Los scripts de `linux/` del fork ya eran los de la punta de `linux-test`
+(más `play.sh`, propio): scripts y exe quedan a la par.
+
+Que el camino nuevo de `half_sum` traduce **bien** no tiene prueba aquí:
+solo corre en un host de ondas de 64 y con programas del título. Es el
+código con el que upstream publica su versión de Linux.
+
+### Qué recibe cada PC
+
+- **Windows (RTX 5070 Ti, NVIDIA):** upstream `v1.2.0` y lo que vino
+  detrás, con todas las fases del fork. De `linux-test`, nada que actúe
+  ahí. Primer arranque: traduce y compila todo de nuevo (abajo).
+- **Linux (RX 9060 XT, RADV, Proton):** lo mismo, más lo de la tabla de
+  arriba. Debería dejar de tirar los dispatches de los dos programas que
+  no traducían y volver a usar búferes reservados. Frente a la versión de
+  Linux de upstream le falta lo de «No se hizo» (abajo): nada de eso es
+  específico de una AMD dedicada bajo RADV, salvo quizá la cadencia del
+  barrido y la barrera de `rt.rs`.
+
+### Una semilla dentro del build
+
+La fase 7 dejó la semilla como un archivo que había que llevar a mano y
+dijo que distribuirla era decisión del usuario. **El usuario decidió
+incluirla en el fork** (su respuesta, transmitida por la sesión
+coordinadora: «Sí, incluirla en el fork»). El motivo: la primera sesión
+del PC de Linux, con el historial vacío, hizo 1.528 pipelines en su primer
+draw (12,1 s de esperas).
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| El build lleva una semilla (`crates/larp-core/seed/pipeline-seed.txt`, con `include_str!`). El arranque la lee si no hay `pipeline-seed.txt` junto a `larp.exe` y `LARP_PIPELINE_SEED` no nombra ninguna. Orden: el archivo que nombra la variable; si no, el de junto al exe; si no, la de dentro. Todo lo demás es la fase 7: va detrás de las listas propias, dentro del presupuesto, y no se copia a ellas | `LARP_PIPELINE_SEED=0` no lee ninguna (el de siempre) | Linux, en cada push: `the_built_in_seed_is_a_seed_with_no_line_passed_over` (el archivo es una semilla, sin ninguna línea que no sea clave y tamaño, y es exactamente lo que escribe el exportador: no se puede cometer otra cosa bajo ese nombre). Las pruebas de `larp-gpu` no leen la semilla de dentro (sus instalaciones no tienen más listas que las suyas) | La línea `pipelines: the seed list (built into the executable) names N ...; X and Y of them are not in this install's own lists, and Z of those are made now ...` y, en la primera sesión de una instalación nueva, `first asks ... found theirs made / not made` |
+
+- **Qué contiene:** claves y tamaños, nada más. Una clave son 32 dígitos
+  hexadecimales de un hash sobre los hashes de los contenedores de los
+  shaders de un pipeline y su estado gráfico (`make::key_of`); un tamaño
+  es la longitud del blob de un driver. No hay bytes del título.
+  `.larp-root` prohíbe meter en el árbol lo derivado de los archivos del
+  juego; los hashes de sus shaders ya dan nombre a los archivos de
+  `shaders/replace`. `larp pipeline-seed` sigue negándose a escribir dentro
+  del clon: poner ahí una lista es un acto deliberado.
+- **Cómo se renueva:** el usuario juega; en ese PC, `python3
+  tools/merge-seeds.py <salida fuera del clon>
+  crates/larp-core/seed/pipeline-seed.txt <caché>/pipelines` une la semilla
+  cometida con las dos listas de esa instalación (solo claves y tamaños;
+  cualquier otra línea se cuenta y se deja fuera) y dice cuántas claves
+  tiene cada entrada, cuántas solo ella y cuántas comparten; se copia el
+  resultado sobre `crates/larp-core/seed/pipeline-seed.txt` y se comete. La
+  prueba de arriba falla si el archivo no es una semilla limpia. (`larp.exe
+  pipeline-seed` sigue sirviendo para sacar la de una instalación sola.)
+- **Series S y Series X.** El usuario pidió que la semilla sirva en los dos
+  perfiles («la idea no es compartir entre ordenadores sino la fluidez»).
+  El historial de Windows se jugó como Series S y el de Linux como Series
+  X. Lo que dice el código: la clave de un pipeline **no lleva el perfil**;
+  es un hash de los hashes de los contenedores de sus shaders y de su
+  estado gráfico (`make::key_of`), y la de su variante sale de ella
+  (`quad_key`). El perfil cambia lo que el título lee como tipo de consola
+  y su memoria (`larp-hle/src/modules/xsystem.rs`, `larp-gpu/src/console.rs`);
+  si con eso el título crea sus pipelines con otros shaders u otro estado,
+  las claves serán otras, y eso **no está en el repo: lo decide el
+  título**. Se resuelve de forma que sirva en los dos casos:
+  - La semilla cometida une las listas de los dos PCs
+    (`tools/merge-seeds.py`), tomando de cada una por turno: si las claves
+    son las mismas, es una lista más larga; si no, lleva las de los dos
+    perfiles, y un arranque que solo tenga sitio para una parte toma de los
+    dos por igual. La salida de la herramienta dice cuántas comparten: es
+    la medida de si los perfiles comparten claves.
+    **Medido al cometerla:** el PC de Linux (Series X) aportó 2.310
+    pipelines dibujados y 241 con variante; el de Windows (Series S), 2.789
+    y 321. **Comparten 1.848 y 216**; solo en Linux 462 y 25, solo en
+    Windows 941 y 105. Es decir, el 80 % de lo dibujado como Series X en
+    una AMD bajo Linux tiene la misma clave que lo dibujado como Series S
+    en una NVIDIA bajo Windows: **las claves no son por perfil** (ni por
+    tarjeta). Lo que no coincide puede ser del perfil o simplemente de
+    sitios distintos del juego; las listas no lo distinguen. La semilla
+    cometida (`bf1c148`) tiene 3.251 dibujados (276 MB de blobs por sus
+    tamaños) y 346 con variante. Para engordar la parte más fina, la de
+    Series X: jugar en ese perfil y repetir el paso de arriba.
+  - El historial propio de una instalación ya acumula el perfil que se
+    juegue: `drawn-pipelines.txt` admite 32.768 líneas (un perfil lleva
+    unas 2.600 tras varias sesiones) y pone primero lo de la última
+    ejecución, así que el perfil recién jugado va delante. La lista de
+    creaciones tampoco es por perfil: el arranque crea las de todos los
+    perfiles jugados y conserva, dentro del presupuesto, las que algún draw
+    pidió. No hay nada en cómo se aplican las listas que impida encontrar
+    hecho en su primer draw un pipeline conservado o de la semilla en un
+    perfil u otro: se buscan por clave.
+  - El límite es el presupuesto (`LARP_PIPELINE_KEEP_MB`, 512): la lista de
+    Windows eran 203 MB; dos perfiles con claves distintas serían unos 400
+    y aún caben, pero dejan menos sitio a las variantes. Si la línea del
+    arranque `pipelines: of N graphics pipelines the draws of earlier runs
+    asked for ...; the other M did not fit` dice que M no es 0, subir
+    `LARP_PIPELINE_KEEP_MB` (cada MB es memoria del proceso).
+
+### Estar al día a partir de ahora
+
+`tools/sync-upstream.sh` (bash): trae `upstream` con sus etiquetas y dice
+cuántos commits va `main` por detrás, qué etiquetas no tiene, si la
+actualización es «FULL» para la caché de shaders (la regla de upstream:
+cambió algo en `crates/larp-shader`, `shader_cache.rs` o `shaders` desde el
+último merge), en qué archivos se pararía un merge (un merge de prueba en
+memoria, `git merge-tree --write-tree`) y qué tiene `linux-test` sobre
+`main`. **No mezcla ni toca el árbol de trabajo.** Probado: sobre el
+commit anterior al merge nombra los seis archivos en que el merge real se
+paró.
+
+El merge no se automatiza a propósito. Upstream trabaja en el mismo
+código que las fases 1, 5, 6 y 7 (esta vez rehízo la lista de pipelines
+dibujados con el mismo nombre de archivo); cada conflicto ahí es elegir
+entre dos comportamientos, y lo tiene que decidir una persona o un agente
+que lea los dos lados. Lo mismo con `linux-test`: cada vez hay que mirar
+qué de lo nuevo actúa solo bajo Wine.
+
+### Qué verá el usuario al actualizar
+
+1. **El primer arranque traduce y compila todo de nuevo, en los dos PCs.**
+   Upstream cambió el traductor (unas 4.900 líneas) y marca `v1.2.0` como
+   «Shader Cache Impact: FULL»: la clave de la caché de traducciones
+   cambia y, con ella, los nombres de los blobs. No hay que borrar nada.
+   **Son horas, no minutos** (abajo, «Lo primero que se vio con el
+   juego»): en Linux se midieron de 2,7 a 5,3 pipelines por segundo, de 4
+   a 8 horas para los 88.000; en Windows, por el ritmo de la fase 6, cerca
+   de 2 horas. Una vez. Si se corta, el siguiente arranque sigue.
+2. Los arranques siguientes, como antes (34,9 s medidos en Windows).
+3. En Linux deberían desaparecer del log los dos `shader: does not
+   translate ... a wave sum of 16-bit floats`, sus `dispatch: dropped, no
+   host pipeline`, el aviso de `LARP_UPSCALER_SCALE` y el de
+   `LARP_WINE_NO_SPARSE`.
+4. Una instalación sin historial lee la semilla de dentro del build.
+
+**Qué mirar primero (regresiones de imagen):** lo mismo que tras la fase
+6. En Windows, el pelo al sol y las luces y sombras en bloques, en el
+mismo sitio y hora de siempre: el traductor es el de upstream `v1.2.0`, no
+el que el usuario validó. En Linux, además, lo que dibujen los dos
+programas que antes se tiraban (no se sabe qué son: ninguna línea los
+nombra más que por su hash) y cualquier cosa rara en geometría lejana o
+trazado de rayos (vuelven los búferes reservados).
+
+**Qué mandar:** de los dos PCs, del primer arranque y de una sesión:
+
+- la hora de la primera línea del log y la de `pipelines: every queued one
+  is made, the title gets its input ...` (lo que tardó), con esa línea
+  entera;
+- `shader replacements: folder read ... usable=N ...`;
+- `pipelines: the seed list (...) names ...` y `pipelines: of N graphics
+  pipelines the draws of earlier runs asked for ...`;
+- las últimas `pipelines asked for by draws and dispatches this run`,
+  `pipelines made by the title's threads in play`, `quad mask variants
+  made at the start`, `hitch: ... this run` y `times between presents over
+  the run`;
+- cualquier línea `does not translate`, `dispatch: dropped`, `host
+  pipeline: refused` y todos los WARN y ERROR;
+- de Linux: `host device: wave lanes`, la línea de `LARP_WINE_NO_SPARSE`
+  si sale, y `guards: hot blocks rest unguarded ...`.
+
+No se hizo, y por qué:
+
+- **Mezclar `linux-test` entera.** Lo que cambia el comportamiento en
+  todos los PCs sin nada que lo seleccione por plataforma se dejó fuera:
+  la lección de este fork es que un cambio sin verificar rompió la imagen
+  en el PC de NVIDIA. En concreto:
+  - `dlssfg.rs`: el ritmo de la generación de frames de DLSS espera por
+    eventos de fence. Solo actúa con DLSS, es decir, en el PC de Windows,
+    y no aporta nada al de Linux (FSR).
+  - `host.rs`: el barrido de recursos soltados pasa a cada segundo sin
+    esperar a la tarjeta (lo anterior, con `LARP_SWEEP_SETTLE=1`). Toca lo
+    mismo que `5b29228`, candidato de los bloques de la fase 6.
+  - `rt.rs`: una barrera de UAV más, sobre el búfer de cuentas, antes de
+    cada dispatch de los pases de trazado de rayos. Es la dirección
+    prudente (ordena más, no menos) y podría importar en Linux: **si en
+    Linux hay defectos en sombras o reflejos trazados, es lo primero que
+    traer**, junto con el barrido.
+  - La familia UMA (gráfica integrada: copias pequeñas en la cola gráfica,
+    menos hilos, tres back buffers, `LARP_UMA*`): unas 300 líneas en el
+    camino de envío de `host.rs`. Ninguno de los dos PCs es UMA.
+  - `LARP_DEFER_CACHED_COMPUTE`, `LARP_NATIVE_SHADERS`, `frame_rate` de
+    120 y 240, `LARP_SWAP_BUFFERS`: opcionales, sin uso en los scripts.
+  - `shader_replace.rs`, elegir la variante de heap ancho: con la carpeta
+    completa que produce este build (cada `.dxil` con su gemelo de
+    `heap-2097152`) no cambia nada.
+  - El contenedor de un shader como `Arc<[u8]>`: sin efecto.
+- **La forma de upstream de conservar los pipelines dibujados**
+  (`LARP_KEEP_DRAWN_PIPELINES`): arriba. Lo que se pierde frente a
+  upstream: su guarda de commit (deja de conservar con menos de 4 GiB
+  libres). Aquí lo conservado está acotado por el presupuesto (512 MB),
+  no por la memoria libre.
+- Automatizar el merge: arriba.
+- Una semilla por perfil de consola, o que el arranque sepa de qué perfil
+  es cada clave: la clave no lo dice y el título no anuncia qué va a
+  crear; una sola lista con las de los dos sirve a los dos.
+- Una prueba del camino nuevo de `half_sum`: pide un programa de consola
+  con esa forma exacta y un host de ondas de 64; WARP y la tarjeta de
+  Windows no lo ejecutarían.
+
+### Comprobado, y dónde
+
+| Qué | Dónde | Resultado |
+|---|---|---|
+| Compila para Windows; pruebas de `larp-shader`, `larp-formats`, `larp-core`; el oráculo de LLVM y `dxil_spirv` con sus listas aceptadas **sin cambios** (`known.txt` de los dos y `ONE_OPCODE_FLOOR` como estaban) | El contenedor de Linux de esta sesión, antes de cada push | Bien. Un solo aviso del compilador, de upstream (`apps/larp/src/host_name.rs`, campo `renamed`) |
+| El cambio de `half_sum` no altera ningún módulo que ya traducía | Aquí: los 1.490 contenedores de la prueba `dxil_spirv`, con y sin el cambio | Idénticos byte a byte |
+| Build release y de diagnóstico, paquete (247 archivos esperados y presentes), pruebas de Windows sin dispositivo (`larp_gpu` 200, entre ellas las dos de `watch/journal_tests.rs` y las de #1587) y sobre el adaptador por software: las cinco del dispositivo, pipelines conservados (fase 1 y 6), creados por adelantado (fase 5), variantes y semilla (fase 7), detile en la tarjeta (fase 4) | GitHub, ejecución 47711548914, commit `d5083fa` | Los cuatro jobs en verde |
+| `cargo build --release -p larp` (177 s, con el juego abierto en un menú); `cargo test --workspace --no-fail-fast` (larp 41, larp_core 25, larp_formats 38, larp_game 61, larp_gpu 200, larp_hle 161, larp_loader 5, larp_shader 48; ningún fallo); en la tarjeta real, cada una en su proceso: las cinco del dispositivo con `LARP_TEXTURE_DETILE_GPU_MB=128` (`5 passed`), y con `LARP_SHADER_REPLACE=0` la de pipelines conservados, la de creados por adelantado y la de variantes y semilla (`ok` las tres) | PC de Windows (RTX 5070 Ti, sin `LARP_WARP*`), commit `cad10ad` | Bien. `target\shader-replace`: 247 archivos, 158 en el nivel superior |
+| `./linux/build.sh` (137 s, 87 shaders de sustitución, 247 archivos, 158 arriba); `./linux/run.sh --dry-run`: salida 0, `0 missing`, `shader replacements: folder read ... usable=87 with_structure_views=64 with_interface=7 refused=0`, ningún WARN de la capa; el aviso de `LARP_UPSCALER_SCALE` ya no sale | PC de Linux, commit `cad10ad` | Bien. El ensayo no llega a crear el dispositivo: no dice nada de `LARP_WINE_NO_SPARSE` ni de las traducciones |
+| La semilla: la prueba de `larp-core` en los dos PCs al cometerla; y en el arranque real de Linux la línea `pipelines: the seed list (built into the executable) names 2310 ... (0 of its lines passed over); 0 and 0 of them are not in this install's own lists` (esa instalación ya tenía todo lo que la semilla llevaba entonces) | Los dos PCs | Bien |
+
+Los commits de después de `cad10ad` solo cambian el archivo de la semilla
+(`bf1c148`) y documentos: no se volvieron a compilar en los PCs. La
+ejecución de GitHub de `bf1c148` (47713288594) estaba en curso al cerrar
+este texto; su resultado está en el informe de entrega.
+
+### Lo primero que se vio con el juego: el primer arranque son horas, no minutos
+
+El usuario arrancó el título en Linux con el build de `cad10ad` mientras
+se cerraba la fase. Leído de su log por la sesión de ese PC (solo
+lectura), a los 5 minutos:
+
+- `pipelines: those of the title's creations in earlier runs are queued
+  listed=88517 queued=88517 quad_mask_variants=247
+  quad_mask_variants_made_ahead=1964`.
+- La cola bajó de 83.955 a 82.357 en 302 s: **5,3 pipelines por segundo, y
+  2,7 en el último minuto**, con los 12 hilos de trabajo ocupados (1.167 %
+  de procesador). A ese ritmo, los 82.000 que quedaban son **entre 4 y 8
+  horas**. El arranque en frío anterior de ese PC había hecho 58.639 en
+  252 s (232 por segundo).
+- Ningún `does not translate`, ningún `dispatch: dropped`, ningún aviso de
+  `LARP_WINE_NO_SPARSE` ni de `LARP_UPSCALER_SCALE` hasta ese momento (el
+  juego seguía en el menú, sin dibujar el mundo).
+
+**No se sabe por qué es 50 veces más lento que el arranque en frío
+anterior.** Lo que encaja, sin comprobar: entonces el driver ya tenía
+compilado ese mismo código (la caché de shaders de Mesa, de una instalación
+anterior con el traductor viejo) y ahora cada pipeline es una compilación
+de verdad, porque el traductor nuevo escribe otro DXIL. En Windows el
+único dato comparable es el de la fase 6: 10.077 compilaciones de verdad en
+13 minutos, 13 por segundo; con 88.000 serían **cerca de 2 horas**. No se
+descarta que algo del merge lo haga más lento de lo que sería con el build
+de upstream; no hay con qué compararlo sin una medida de su `v1.2.0` en el
+mismo PC.
+
+Qué hacer mientras tanto: dejarlo terminar una vez (el título espera en el
+menú; si se cierra, lo compilado queda en disco y el siguiente arranque
+sigue desde ahí). `LARP_PRELOAD=1` hace ese arranque y sale solo al
+terminar, sin esperar a nadie; `LARP_PRELOAD_THREADS=max` usa todos los
+procesadores. Y mandar la hora de la primera línea y la de `every queued
+one is made`: es el número que falta.
+
+Sin comprobar:
+
+- **Todo con el título**, en los dos PCs: la imagen con el traductor de
+  upstream `v1.2.0`, cuánto tarda el primer arranque, que los dos
+  programas de Linux se vean bien ahora que traducen, y el efecto de la
+  semilla en una instalación nueva.
+- El camino nuevo de `half_sum`, fuera de que compila y de que no cambia
+  ningún módulo del corpus.
+- `keep_graphics_pipelines` (el opcional de upstream para 64 GB) junto
+  con las fases del fork: compila y sus pruebas unitarias pasan; no se
+  ejecutó con ningún dispositivo.
+- Una semilla hecha como Series S en una ejecución como Series X.
