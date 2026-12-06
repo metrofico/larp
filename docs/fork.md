@@ -726,3 +726,194 @@ Sin comprobar:
 - Un upload que no consigue búfer de filas en la tarjeta se queda sin
   copia (contado, «expected 0»), igual que ya pasaba al que no conseguía
   memoria de subida; no hay forma de provocarlo en la prueba.
+
+## Fase 5: los pipelines que se vuelven a crear en mitad del juego
+
+La primera sesión con el juego (primera ejecución de una instalación nueva,
+RTX 5070 Ti Laptop de 12 GB, 24 hilos, 32 GB, 18 hilos de trabajo) midió:
+
+- 26 tirones (frames de 500 ms o más) en 5 minutos, 45,4 s en total; por
+  la espera más larga: `PipelineMake` 39,9 s, ninguna espera de la capa
+  2,4 s, `CardWait` 1,7 s, `LineWait` 1,4 s. El frame más largo, 5,7 s (la
+  entrada al mundo, 7 hilos en `PipelineMake` a la vez).
+- `pipelines asked for by draws and dispatches this run`: 1.632 primeras
+  peticiones de pipelines gráficos, ninguna lo encontró creado; 1.754
+  peticiones esperaron o crearon el suyo, 67.742 ms en total, la más larga
+  1.979 ms. Son unos 41 ms por pipeline vuelto a crear, donde el
+  comentario de `pipeline/make.rs` esperaba «milisegundos» (la cifra de
+  upstream: 102.687 creados desde sus blobs en 43-47 s con los hilos de
+  trabajo).
+- La cola de pipelines llevaba 3 s vacía cuando empezaron: no era
+  competencia con el calentamiento del menú.
+- El log normal no decía si esas creaciones cargaron un blob o compilaron:
+  el desglose existía solo en nivel debug.
+- La lista de la fase 1 no pudo actuar: era la primera ejecución.
+
+Por qué pasa: upstream crea los ~95.000 pipelines del título en el menú,
+guarda su blob en disco y los libera (conservarlos todos son 11,7 GB). El
+primer draw con cada uno lo vuelve a crear desde el blob **en el hilo del
+título que graba ese draw**, y el frame espera.
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| Línea `pipelines made by the title's threads in play ...` en el log de todos los builds, junto a la de peticiones: de los pipelines que creó un hilo del título con el juego ya en marcha, cuántos se cargaron con el blob de su entrada en disco, cuántos con un blob que aún estaba en la cola del escritor, cuántos se compilaron por no haber entrada, por rechazar el host el blob (con el código) o por estar dañada la entrada; de cada clase la cuenta, el total y el más largo. Y de ese tiempo: lectura de las entradas, la llamada de creación del host, `GetCachedBlob`, las root signatures, las traducciones y el resto (trabajo de la capa: el plan de enlaces y los hashes de los nombres). Lo que añade a cada creación: cuatro lecturas de reloj y unas sumas en una variable del hilo | ninguno: es una línea | compila para Windows; la prueba de abajo la escribe en la salida de GitHub con los números del adaptador por software | la línea entera de la siguiente sesión: dice por qué son 41 ms |
+| La línea de arranque de la lista de la fase 1 (`pipelines: of N graphics pipelines the draws of earlier runs asked for ...`) dice además cuántos pipelines de la lista no cupieron en el presupuesto y cuántos MB de blobs son | ninguno | compila; la aritmética es la de `created::drawn_within`, que ya tenía prueba | ese número, para decidir `LARP_PIPELINE_KEEP_MB` |
+| Pipelines creados por adelantado (`pipeline/make.rs`, `predict`): cuando un draw pide por primera vez un pipeline gráfico, los hilos de trabajo vuelven a crear desde sus blobs los pipelines liberados que se espera que pidan los draws siguientes, y los guardan aparte; el draw que llega se lo lleva sin esperar. Los que nadie pide se quedan dentro de un espacio acotado y se liberan los más antiguos para hacer sitio a los nuevos | `LARP_PIPELINE_AHEAD` (activo; `0` = como antes: solo crea el hilo cuyo draw pide). También apagado con `LARP_PIPELINE_KEEP_MB=0` o `LARP_PIPELINE_BLOBS=0` | GitHub, adaptador por software, en cada push: `released_pipelines_made_ahead_are_the_ones_first_draws_make_and_stay_within_their_room` (abajo), y dos pruebas unitarias del orden de la cola y del interruptor | la línea `pipelines made ahead of their first draw this run ...` y los segundos de `PipelineMake` en las líneas `hitch:`, con el interruptor en cada posición y la misma ruta |
+
+### Qué se predice, y por qué eso
+
+Lo primero que se evaluó fue no predecir: si los pipelines de un frame se
+conocieran antes de ejecutarlo, se mandarían todos a la vez a los hilos de
+trabajo y el frame esperaría al conjunto. **No se puede**: el título enlaza
+un pipeline (`list.rs`, `set_pipeline`) en el mismo hilo y en el mismo
+momento en que graba el draw que lo usa (`draw.rs`), y la capa graba los
+comandos del host ahí mismo, así que el siguiente pipeline de un hilo no
+se conoce hasta que ese hilo ha esperado por el anterior. Adelantar la
+petición al enlace no gana nada por lo mismo. Las rachas de 0,6 a 4,4 s en
+un solo hilo son eso: una cadena de pipelines nuevos, uno tras otro.
+
+Lo que el título sí dice antes de dibujar son sus creaciones: crea todas
+las permutaciones de cada material (`pipeline/created.rs`), una tras otra.
+De ahí dos predictores, los dos activos y contados por separado porque
+ninguna ejecución dice todavía cuál acierta:
+
+- **Orden de creación**: los 4 creados antes y los 4 después del pipeline
+  pedido, en el orden de creación de esta ejecución o, si el título aún no
+  lo ha creado, en el de la lista de ejecuciones anteriores.
+- **Shader compartido**: los que comparten con él un shader (el de vértices
+  o mesh, o el de píxel), si ese shader tiene 12 pipelines como mucho. Un
+  shader con más (un píxel de solo profundidad, un mesh de todos los
+  materiales) no dice nada de cuál viene después.
+
+Como mucho 30 por petición. Todos los números (4, 12, 64, 512, uno de cada
+ocho) son valores de partida sin medir: se ajustan con la línea de abajo.
+
+### Qué límites tiene
+
+- **Memoria**: un solo presupuesto, `LARP_PIPELINE_KEEP_MB` (512). Con el
+  interruptor activo la lista de la fase 1 toma como mucho siete octavos
+  (448 MB) y lo creado por adelantado y sin pedir ocupa lo que la lista
+  deje (64 MB como mínimo; todo, en una primera ejecución sin lista),
+  contado por los bytes de sus blobs. Al pasarse se liberan los más
+  antiguos sin pedir. Un pipeline que un draw ya pidió se conserva toda la
+  ejecución, como antes de esta fase (eso no lo cambia nadie aquí).
+- **CPU**: los hilos de trabajo siguen como upstream los deja en juego:
+  los de fuera del menú (`default_workers_for`; los extra del menú,
+  `while_held`, ya se han ido) y con prioridad por debajo de la normal.
+  No se encolan más de 64 a la vez (lo que no cabe se cuenta), y nada
+  mientras el título está retenido en el menú.
+- **Un predictor que no acierta se apaga solo**: cuando se han liberado
+  512 de sus pipelines sin que nadie los pidiera y menos de uno de cada
+  ocho de los creados fue pedido, deja de usarse y lo dice una vez
+  (`pipelines made ahead: no more of those ...`).
+- No cuentan como «en cola»: ni la barra de progreso ni el watchdog del
+  título cambian.
+- Sin blobs (`LARP_PIPELINE_BLOBS=0`) cada uno sería una compilación entera
+  por una apuesta: apagado.
+
+### Qué demuestra la prueba
+
+Sobre el dispositivo de la capa, 24 pipelines (6 shaders por 4 estados) por
+«arranque», creados y liberados como los deja el menú:
+
+1. Interruptor apagado: nada se coloca ni se predice; los 24 primeros
+   draws crean o esperan el suyo. Se guarda lo que recibe cada draw.
+2. Interruptor activo: el primer draw sigue creando el suyo; los hilos de
+   trabajo crean los 4 vecinos y los 3 del mismo shader (contados por
+   predictor, exactos). Sus primeros draws los encuentran: ninguna espera,
+   ninguno creado por el hilo que pide, y lo que recibe cada uno es igual
+   a lo del paso 1. El resto de los 24, en el estado en que los pille
+   (guardado aparte, creándose, en cola, sin predecir): igual también, y
+   al final no queda ninguno guardado aparte.
+3. Sin pedir: otro arranque, 7 creados por adelantado que nadie pide; se
+   reduce el espacio a la mitad y se provocan otros 7: lo guardado queda
+   dentro del espacio, los liberados más los guardados suman los creados,
+   y cada liberado queda como lo dejó el menú y su draw lo crea como
+   antes.
+
+Pasó a la primera en GitHub (ejecución 47675120688, commit `d21d3ae`,
+los cuatro jobs en verde). Sus líneas en esa salida: 18 creados por
+adelantado por orden de creación (5 encontrados, 11 liberados sin pedir) y
+25 por shader (13 encontrados, 6 liberados); los blobs del adaptador por
+software pesan tan poco que los MB salen como 0.
+
+Lo que **no** demuestra: que los predictores acierten con el título, ni
+nada de tiempos. Que el objeto del host se libera lo garantiza el dueño
+único en Rust (sale del `Pending` y se suelta); no se comprobó el contador
+de referencias de D3D12.
+
+### Qué mandar de la siguiente sesión
+
+Las últimas apariciones de estas líneas (se repiten como mucho cada 20 s,
+la última es la de toda la ejecución):
+
+1. `pipelines asked for by draws and dispatches this run: ...` (la de
+   siempre): primeras peticiones que encontraron el suyo creado y no, y
+   los ms esperados.
+2. `pipelines made by the title's threads in play ...` (5 renglones): son
+   los **fallos**, cuántos y sus ms, y dónde se fue el tiempo. Si domina
+   «loaded with the blob of an entry on disk» con `the host's creation
+   calls`, los 41 ms son el driver cargando el blob y solo sirve sacarlo
+   del hilo del título (este cambio) o conservar más (el presupuesto). Si
+   domina «compiled, ...», los blobs no estaban o se rechazaron, y el
+   código de rechazo dice por qué. Si domina `reading entries`, es el
+   disco (o el antivirus).
+3. `pipelines made ahead of their first draw this run ...` (4 renglones):
+   por predictor, `queued`, `made by a worker and kept aside`, `found by
+   their first ask` (**aciertos**), `first asks that found a worker making
+   theirs` (aciertos a medias: esperaron menos), `let go unasked for the
+   room` con sus MB (**desperdicio**), y lo guardado sin pedir ahora.
+   Aciertos entre creados es la tasa de cada predictor.
+4. La última `hitch: ... this run:` y `times between presents over the
+   run`.
+5. Del arranque de una segunda ejecución: `pipelines: of N graphics
+   pipelines the draws of earlier runs asked for ...; the other M did not
+   fit, X MB of blobs`.
+
+### El presupuesto (`LARP_PIPELINE_KEEP_MB`) se queda en 512
+
+No se sube ni se hace depender de la memoria del PC: no hay con qué
+justificarlo. El único dato del código es el de upstream (un pipeline vivo
+retiene más o menos los bytes de su blob: 11,7 GB para 95.000, 123 KB de
+media), y con él 512 MB son unos 4.000 pipelines; la primera sesión pidió
+1.632 en 5 minutos, que por esa media caben (unos 200 MB), pero los de
+mesh pueden pesar más que la media y no se sabe cuánto. El proceso estaba
+en 21,7 GB privados en un PC de 32. El número que decide es el del punto 5
+de arriba: si «did not fit» es 0, subirlo no cambia nada.
+
+### La lista de pipelines dibujados se guarda durante la ejecución
+
+Se comprobó: no solo al salir. Cada pipeline pedido marca la lista como
+pendiente (`created::note_drawn`), `created::waiting()` lo ve, y el barrido
+del host pide un guardado como mucho cada 20 s (`blobs::save_soon`), que
+reescribe `drawn-pipelines.txt` entero con un renombrado. Si el proceso
+muere se pierden como mucho los últimos 20 s. No hizo falta tocarlo.
+
+No se hizo, y por qué:
+
+- Mandar a la vez todos los pipelines de un frame, sin predecir: arriba,
+  el título no los dice antes.
+- Aplazar el draw hasta que su pipeline esté: el encargo lo prohíbe, y
+  cambiaría el orden de lo grabado.
+- Predecir con lo que dibujaron ejecuciones anteriores en ese sitio: la
+  lista de la fase 1 ya crea y conserva esos desde el menú; lo que queda
+  fuera es lo que no cabe, y eso lo decide el presupuesto, no un predictor.
+- Subir o adaptar el presupuesto: arriba.
+- Subir la prioridad o el número de los hilos de trabajo en juego: compiten
+  con los hilos del título y no se puede medir aquí.
+- Cronometrar cada paso de `HostPipeline::new` (plan de enlaces, hashes de
+  los nombres): son CPU de la capa sin llamadas al sistema; salen juntos
+  como «the rest». Si ese resto resulta grande, lo siguiente es no
+  recalcular en cada recreación el hash del DXIL (hoy se copia y se
+  resume entero para el nombre del blob).
+- `ID3D12PipelineLibrary`: sigue sin evaluar (fase 1).
+
+Sin comprobar:
+
+- Todo con el título: la tasa de acierto, el efecto en los tirones, el
+  coste de CPU de lo creado en vano, y si 64 MB bastan cuando la lista
+  llena su parte.
+- Con el interruptor activo y una lista que antes llenaba los 512 MB, la
+  lista conserva 64 MB menos que en la fase 1.
+- Drivers reales y vkd3d-proton: solo se ejecutó en WARP.
+- El build de diagnóstico compila; sus líneas extra no se ejecutaron.
