@@ -74,8 +74,10 @@ fn sizes(dimension: Dimension, block: u32) -> &'static [[u32; 5]] {
 }
 
 /// Every case of one element kind: each dimension and mode of
-/// `crate::carddetile::PROVEN` with each of its sizes.
-fn cases(element: usize) -> Vec<Case> {
+/// `crate::carddetile::PROVEN` with each of its sizes. The bytes are other
+/// ones for each path (`card`): a host texture made where one of the other
+/// path's was holds none of its own.
+fn cases(element: usize, card: bool) -> Vec<Case> {
     let (bytes, block) = crate::carddetile::ELEMENTS[element];
     let mut cases = Vec::new();
     for (dimension, modes) in crate::carddetile::PROVEN {
@@ -91,7 +93,7 @@ fn cases(element: usize) -> Vec<Case> {
                 let key = described(dimension, [width, height, depth, levels], FORMATS[element], mode);
                 let Some(shape) = shape(&key, first, false) else { panic!("{name}: no console layout") };
                 assert_eq!((shape.layout.desc.element_bytes, shape.layout.desc.block, shape.layout.desc.swizzle.0), (bytes, block, mode), "{name}");
-                let tiled = memory(cases.len() as u32 + 1, shape.size);
+                let tiled = memory(cases.len() as u32 + if card { 2049 } else { 1 }, shape.size);
                 cases.push(Case { name, shape, tiled });
             }
         }
@@ -175,11 +177,11 @@ fn uploads_detiled_on_the_card_are_the_ones_the_cpu_detiles() {
     assert!(crate::carddetile::most() > 0, "LARP_TEXTURE_DETILE_GPU_MB is 0");
     let (mut compared, mut all, mut wrong) = (0, 0, Vec::new());
     for element in 0..crate::carddetile::ELEMENTS.len() {
-        let cases = cases(element);
-        all += 2 * cases.len();
-        // By the CPU first: what the read back says of the path that was
-        // there is the measure of the test itself.
+        // By the CPU too: the path that was there, through the same drain
+        // and read back.
         for card in [false, true] {
+            let cases = cases(element, card);
+            all += cases.len();
             let by = if card { "the card" } else { "the CPU" };
             for (case, got) in cases.iter().zip(uploaded(&cases, card)) {
                 // A texture the host does not make has no upload on either
@@ -203,4 +205,23 @@ fn uploads_detiled_on_the_card_are_the_ones_the_cpu_detiles() {
     // kind of texel, seven of textures and three of volumes for each of
     // block: 82 and 68 cases, on both paths.
     assert_eq!((compared, all), (1092, 1092));
+
+    // The measure of the test itself: a dispatch with two of its constants
+    // exchanged (words 14 and 15, where the bits of x and of y inside a
+    // block go) must leave a texture that is not the CPU's.
+    const R8G8B8A8: u32 = 28;
+    const SW_4KB_S: u32 = 5;
+    let key = described(Dimension::Tex2d, [64, 64, 1, 1], R8G8B8A8, SW_4KB_S);
+    let shape = Arc::new(make_shape(&key, 0, false).expect("the console layout"));
+    let desc = crate::resource::placed_host_desc(&shape.desc).expect("a host description");
+    let f = shape.footprints(&desc).expect("the footprints");
+    let mut passes = crate::carddetile::passes(&shape.layout, R8G8B8A8, &f.parts).ok().expect("the dispatches");
+    for pass in &mut passes {
+        pass.words.swap(14, 15);
+    }
+    assert!(shape.card.set(Ok(passes)).is_ok());
+    let tiled = memory(4097, shape.size);
+    let case = [Case { name: "exchanged constants".into(), shape, tiled }];
+    let got = uploaded(&case, true).remove(0).expect("a host texture");
+    assert!(holds(&case[0], &got).is_err(), "a wrong dispatch left the CPU's texture: the test compares nothing");
 }

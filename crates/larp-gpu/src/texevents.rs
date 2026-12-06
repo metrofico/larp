@@ -18,6 +18,8 @@
 //!   the view names and detiled into upload memory, by the layer's texture
 //!   thread or by the drain that reaches the upload first ([`Late`]): the
 //!   title keeps the memory a view names as it is until it releases it.
+//!   Where the card can detile them (`crate::carddetile`) they are read
+//!   into upload memory as they are, and detiled by the drain's list.
 //! - A submission puts the queued copies on the host queue ahead of its
 //!   lists (`Host::texture_send`, [`take`]), then makes the slots the events
 //!   wrote. A slot that shows the same texture at other levels keeps

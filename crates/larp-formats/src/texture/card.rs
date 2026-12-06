@@ -294,7 +294,7 @@ mod tests {
                 }
             }
         }
-        assert!(compared > 3000, "{compared}");
+        assert_eq!(compared, 4431);
     }
 
     #[test]

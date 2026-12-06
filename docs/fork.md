@@ -543,3 +543,186 @@ Sin comprobar:
   Proton Experimental puede llevar otro. Cambiar de commit es cambiar
   `DXIL_SPIRV_COMMIT` en el workflow.
 - El comportamiento de cualquier driver de Vulkan con ese SPIR-V.
+
+## Fase 4: el «detile» de las texturas lo hace la tarjeta, no la CPU
+
+Los bytes de textura del título están en el orden de bloques de la consola
+(«tiled»). Hasta ahora cada subida de una vista colocada
+(`texevents::read_late`) los leía a un búfer del hilo y de ahí los
+reordenaba en filas hacia la memoria de subida: dos pasadas de la CPU por
+cada byte, la segunda saltando de dirección en dirección, en el hilo de
+texturas o, para lo que ese hilo no había alcanzado, en el hilo del envío y
+sus lectores (`TextureRead` en las líneas `hitch:`; la fase 1 solo repartió
+ese trabajo). Esta fase rehace esa pieza: la CPU copia los bytes una vez,
+tal como están, a la memoria de subida, y la tarjeta los reordena con un
+pase de cómputo dentro de la misma lista que ya hacía las copias.
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| Subidas de vistas colocadas reordenadas en la tarjeta (`crates/larp-gpu/src/carddetile.rs`, `crates/larp-formats/src/texture/card.rs` y `card.hlsl`): un dispatch por subrecurso escribe las filas en un búfer de la tarjeta con la disposición de los footprints del host, y los `CopyTextureRegion` de la lista toman ese búfer como origen en lugar de la memoria de subida. La textura del host se crea igual que antes y la lista conserva su orden (texturas al estado de copia, copias en el orden de los eventos, texturas al estado de lectura) | `LARP_TEXTURE_DETILE_GPU_MB` (128; `0` u `off` = la CPU reordena todo, como antes). El valor es el máximo de MB de filas que esperan a un envío y el máximo que conservan los búferes de filas en la tarjeta | Linux, en cada push: la misma función en Rust contra `Layout::offset` y `Layout::detile` byte a byte (`card::tests`). GitHub, adaptador por software: `uploads_detiled_on_the_card_are_the_ones_the_cpu_detiles` (abajo, qué cubre) | Los segundos de `TextureRead` en la última línea `hitch:`, la línea `texture events: submissions read ...` (ms de los drenajes) y `times between presents over the run`, con `0` y sin él, misma zona de streaming. La línea nueva `texture events: the card detiled ...` dice cuántas subidas y MB fueron por cada camino y por qué. También: memoria de la tarjeta (hasta 128 MB más en búferes de filas) |
+| Línea `texture events: the card detiled N uploads (X MB as the title holds them) in D dispatches; with the switch on the CPU detiled M others (...)`, junto a la de los drenajes | ninguno: es una línea | la prueba de arriba la escribe en la salida de GitHub | — |
+
+### Qué hace el «detile» y qué se llevó a la tarjeta
+
+Respondido desde `crates/larp-formats/src/texture.rs` (que sigue la
+addrlib de AMD tal como la trae Mesa, licencia MIT, citada en su cabecera):
+
+- Es una permutación de elementos enteros. Un elemento es un texel de 1 a
+  16 bytes o, en los formatos comprimidos por bloques, un bloque de 4x4
+  texels de 8 o 16 bytes: ahí se permutan bloques, no texels. La dirección
+  de un elemento es el desplazamiento del nivel dentro de su slice, más el
+  bloque en que cae por el tamaño del bloque, más los bits de sus
+  coordenadas dentro del bloque repartidos a bits fijos del desplazamiento
+  (el patrón de 256 bytes de addrlib y, para bloques mayores, bits de y, x
+  o de y, x, z por turno).
+- Modos que la CPU sabe copiar (`Layout::addressable`): lineal y los modos
+  `S` y `D` de bloques de 256 bytes, 4 KiB y 64 KiB, con una muestra. Los
+  volúmenes en modo `S` son «thick»: el bloque abarca varias capas de
+  profundidad. Los niveles pequeños comparten un bloque (la cola de mips) y
+  se direccionan igual con un corrimiento de sus coordenadas. Arrays y
+  cubos son slices uno tras otro, cada uno con su cadena de niveles.
+- Lo que la CPU **no** sabe copiar tampoco lo hace la tarjeta: los modos
+  con XOR de pipe y banco (`_X`, `_T`, los de los render targets y la
+  profundidad, que dibuja el host) y MSAA. De un formato con plano de
+  stencil las subidas llevan solo el primer plano; se dejaron en la CPU.
+- No existía ninguna prueba de `detile`. La función de la CPU es la
+  referencia: el shader es esa función y se compara con ella.
+
+El pase (`card.hlsl`, 99 líneas): un hilo por cada palabra de 32 bits de
+las filas de salida; cada hilo calcula la dirección de su elemento con 17
+constantes (`Layout::card_pass`; como mucho 8 bits de coordenada por eje,
+cada uno a un bit por debajo del 16, así que caben en un nibble cada uno) y
+copia la palabra. Los elementos de 1 y 2 bytes se juntan de 4 en 4 o de 2
+en 2 por palabra.
+
+### Cómo llega a la textura, y por qué por un búfer
+
+- La lista del drenaje ya copiaba a la textura con `CopyTextureRegion`
+  desde un búfer (la memoria de subida). La documentación
+  (`nf-d3d12-id3d12graphicscommandlist-copytextureregion.md` de
+  `MicrosoftDocs/sdk-api`): «Both the source and the destination may
+  reference texture data located within either a buffer resource or a
+  texture resource». El pase escribe en un búfer de la tarjeta con la misma
+  disposición de footprints y la copia cambia solo de origen.
+- No se escribe directamente en la textura: habría que crearla con acceso
+  desordenado (otra textura que la del camino de la CPU, y los formatos por
+  bloques no lo admiten). Por el búfer, un solo shader sirve a todos los
+  formatos y la textura del host es exactamente la de antes. No se
+  comprobó en la documentación qué formatos admiten acceso desordenado: la
+  ruta elegida no depende de ello.
+- Estados: el búfer de filas se crea en el estado común
+  (`Host::uav_buffer`, el que ya existía) y la lista lo mueve con barreras
+  de transición explícitas (común, acceso desordenado, origen de copia,
+  común), como la lista ya mueve sus texturas. La memoria de subida se lee
+  desde el shader en el estado en que se crea un heap de subida
+  («required starting state for an upload heap»,
+  `ne-d3d12-d3d12_resource_states.md`).
+- Shaders: como los demás pases propios de la capa (`indirect.rs`, la
+  comparación de copias de `host.rs`, `mvfg.rs`, `sharpen.rs`): fuente HLSL
+  compilada con `D3DCompile` (cs_5_1) en el primer uso
+  (`crate::host::compile`), con búferes estructurados de palabras en
+  descriptores raíz, que es lo que también compila vkd3d-shader bajo Wine
+  (`indirect.rs` lo explica). `dxc` y `bin/shader-replace` son solo para
+  los shaders de sustitución del título.
+- Dueños: el pipeline se crea una vez, en el primer hilo que lee una
+  subida. El búfer de filas es del drenaje hasta que su envío termina
+  (`retire`, como la memoria de subida) y luego se guarda para otro
+  drenaje; de los guardados se sueltan los más pequeños cuando pasan del
+  valor del interruptor.
+
+### Qué demuestra la prueba, exactamente
+
+`uploads_detiled_on_the_card_are_the_ones_the_cpu_detiles`
+(`crates/larp-gpu/src/texevents/card_tests.rs`), en GitHub sobre el
+adaptador por software, en cada push: 546 texturas por cada camino (CPU y
+tarjeta, con bytes distintos), subidas por la lista del drenaje de verdad
+(`Host::texture_drain`), y cada textura del host leída de vuelta y
+comparada byte a byte, fila a fila, con `detile_into` de la CPU.
+
+| Dimensión | Modos | Elementos | Formas |
+|---|---|---|---|
+| 2D, arrays y las 6 caras de un cubo | lineal, 256B_S, 256B_D, 4KB_S, 4KB_D, 64KB_S, 64KB_D | texel de 1, 2, 4, 8 y 16 bytes (R8, R8G8, RGBA8, RGBA16F, RGBA32F); bloque de 8 y 16 (BC1, BC3) | 1x1; 5x3 (menor que un bloque); 37x19 y 300x180 con todos sus niveles (tamaños impares, cola de mips, mayor que un bloque de 64 KiB); 64x64 con niveles; array de 3; 6 slices de 40x40; vista desde el nivel 2 de 256x256. Para BC, el nivel superior en múltiplos de 4 (4x4, 8x12, 36x20) |
+| 3D | lineal, 4KB_S y 64KB_S (thick) | los mismos siete | 4x4x4; 33x17x9 y 64x32x40 con niveles; 20x20x3 |
+| 1D | los siete modos | texel de 1 a 16 bytes | 77 con niveles; 1 |
+
+Esa tabla es `carddetile::PROVEN` y `ELEMENTS`: la prueba la recorre
+entera y el código solo manda a la tarjeta lo que está en ella. **Activo
+por defecto para todo lo de la tabla.** Va a la CPU, automáticamente y
+contado por causa en la línea nueva: formatos con plano de stencil, 1D
+comprimido por bloques (el host no tiene esa textura con la que comparar),
+lo que pase del límite de MB por envío, y todo si el pipeline no se pudo
+crear. En la práctica el título no debería tener subidas de las dos
+primeras clases; la línea dirá si las hay.
+
+Además la prueba se mide a sí misma: un dispatch con dos constantes
+intercambiadas tiene que dejar una textura distinta de la de la CPU, y si
+no, falla. Y la prueba de Linux compara la función en Rust con la CPU en
+4.431 subrecursos de todos los modos.
+
+Lo que la prueba **no** demuestra:
+
+- Nada de rendimiento. El adaptador por software no dice nada del coste en
+  una tarjeta real, y aquí no hay título.
+- Que un driver real (NVIDIA, AMD, Intel, vkd3d-proton) ejecute el shader
+  igual: es aritmética entera de 32 bits sin nada exótico, pero solo se
+  ejecutó en WARP 1.0.23.
+- Texturas mayores de 300x180 o 64x32x40: la función es la misma, los
+  tamaños grandes solo se recorrieron en la prueba de Linux hasta esos
+  mismos tamaños.
+
+### Qué se espera, sin número
+
+Por subida, la CPU pasa de leer y luego reordenar (con escrituras
+dispersas a la memoria de subida) a una sola copia seguida. Cuánto baja
+`TextureRead` depende de qué parte del tiempo era el reordenado y cuál la
+lectura de la memoria del título, que sigue igual; no se midió. A cambio la
+tarjeta hace un dispatch por subrecurso y una copia más dentro de su
+memoria, y guarda hasta 128 MB de búferes de filas. Si los frames empeoran
+con el interruptor activo (tarjeta al límite de memoria, `card memory: the
+use passed the budget`), probar `LARP_TEXTURE_DETILE_GPU_MB=32` o `0`.
+
+No se hizo, y por qué:
+
+- **Los niveles en streaming bajo handles (`mips.rs`)**, que es por donde
+  entran los mips que el título carga de disco: su reordenado sigue en la
+  CPU. No corre en el hilo del envío (lo hace el hilo que recibe los
+  últimos bytes de la lectura, o el que coloca una textura ya cargada),
+  así que no es `TextureRead`. No se puede
+  cambiar con la misma pieza sin tocar tres cosas que leen los bytes ya
+  reordenados de la memoria de subida: el hash por pieza de las texturas
+  conservadas (`LARP_KEPT_CHECK`), la imagen del nivel 0 que lee la CPU del
+  título (`cpu_read`) y las imágenes de nivel que se sirven «from upload
+  memory». Además sus lecturas llegan por trozos con el layout recolocado
+  (`relocated`). Es el siguiente candidato si la línea de mips del build de
+  diagnóstico (`detiled ... MB`) pesa; necesita su propia prueba.
+- Las subidas a objetos de textura del título y los planos de vídeo
+  (`texevents::feed_made`): reordenan en el hilo del evento del título y
+  alimentan varias copias del host a la vez; camino distinto, sin tocar.
+- `larp-hle` (`xg.rs`, `dstorage.rs`): son las llamadas del propio título
+  a la librería de layouts, que escriben en memoria del título; ahí el
+  resultado lo lee la CPU del título, no la tarjeta.
+- `streamed.rs`: no reordena, solo lo nombra en un comentario.
+- Escribir directamente en la textura con acceso desordenado para ahorrar
+  la copia de búfer a textura: arriba.
+- Un solo dispatch por subida en vez de uno por subrecurso: los niveles
+  pequeños cuestan un dispatch cada uno; juntarlos pide una tabla por
+  subida y una búsqueda por hilo. Sin medida que lo justifique.
+- Consultar los detilers de otros emuladores: sus repositorios no se
+  alcanzan desde esta sesión, y la función que hacía falta ya estaba en el
+  repo (addrlib, MIT) con su implementación de CPU como referencia.
+- Una prueba de ruptura en una rama aparte, como en la fase 1: no se
+  pueden borrar ramas del fork desde aquí. La sustituye la comprobación de
+  las constantes intercambiadas dentro de la misma prueba.
+
+Sin comprobar:
+
+- Rendimiento con el título, en cualquier tarjeta.
+- Drivers reales y vkd3d-proton (bajo Wine `D3DCompile` es vkd3d-shader:
+  si no compila el shader, la capa lo dice una vez y la CPU reordena todo,
+  contado como «no pipeline»).
+- El build de diagnóstico: ahí la subida sigue pasando por el búfer del
+  hilo para poder calcular su hash (dos copias en vez de una); sus tiempos
+  no son los del build normal.
+- Un upload que no consigue búfer de filas en la tarjeta se queda sin
+  copia (contado, «expected 0»), igual que ya pasaba al que no conseguía
+  memoria de subida; no hay forma de provocarlo en la prueba.
