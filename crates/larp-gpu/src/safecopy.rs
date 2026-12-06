@@ -276,7 +276,11 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        let done = unsafe { larp_read_in_place(dst, src, len) == 0 };
+        if done {
+            crate::runcopies::add(crate::runcopies::Of::InPlaceBytes, len as u64);
+        }
+        done
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -320,11 +324,11 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
-            let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
-                |_| crate::vmcalls::Vm::ReadInPlace,
-            );
+            let done = crate::vmcalls::in_place(|| unsafe { larp_read_in_place(dst, src, len) } == 0);
             step_read(if done { how::HEAPS } else { how::FAULTED });
+            if done {
+                crate::runcopies::add(crate::runcopies::Of::InPlaceBytes, len as u64);
+            }
             return done;
         }
         // While the runtime cannot change what the range shows; if it is
@@ -353,11 +357,11 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // bytes; the source's pages are committed and read-only by our
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
-        let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
-            |_| crate::vmcalls::Vm::ReadInPlace,
-        );
+        let done = crate::vmcalls::in_place(|| unsafe { larp_read_in_place(dst, src, len) } == 0);
         step_read(if done { taken } else { how::FAULTED });
+        if done {
+            crate::runcopies::add(crate::runcopies::Of::InPlaceBytes, len as u64);
+        }
         done
     }
     #[cfg(not(target_arch = "x86_64"))]

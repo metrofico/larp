@@ -12,8 +12,9 @@
 //! each phase of a submission is spent in those calls, and how many there
 //! are, so that what an engine hook would spare can be counted in calls.
 //!
-//! Without the `diagnostics` feature [`timed`] is the call alone and the
-//! phases are nothing.
+//! Without the `diagnostics` feature [`timed`] is the call, counted and
+//! timed by kind for the run's lines (`crate::runcopies`), and the phases
+//! are nothing.
 
 /// The calls counted.
 #[derive(Clone, Copy)]
@@ -197,8 +198,11 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let r = f();
-        let us = started.elapsed().as_micros() as u64;
-        let k = kind(&r) as usize;
+        let took = started.elapsed();
+        let us = took.as_micros() as u64;
+        let kind = kind(&r);
+        crate::runcopies::called(kind, took);
+        let k = kind as usize;
         let phase = stats::NOW.with(|n| n.get().0) as usize;
         let c = &stats::CALLS[phase][k];
         c[0].fetch_add(1, Relaxed);
@@ -214,7 +218,27 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = kind;
+        if !crate::runcopies::on() {
+            return f();
+        }
+        let started = std::time::Instant::now();
+        let r = f();
+        crate::runcopies::called(kind(&r), started.elapsed());
+        r
+    }
+}
+
+/// `f`, a read of title memory in place (`crate::safecopy`): counted and
+/// timed as [`Vm::ReadInPlace`] in diagnostics builds; the read alone
+/// otherwise (a copy of a few bytes is shorter than its timing).
+#[inline]
+pub(crate) fn in_place(f: impl FnOnce() -> bool) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        timed(f, |_| Vm::ReadInPlace)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
         f()
     }
 }

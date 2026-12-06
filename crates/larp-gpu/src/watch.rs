@@ -300,6 +300,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     if failed {
         return false;
     }
+    crate::runcopies::add(crate::runcopies::Of::AskedBytes, ((last - first) * PAGE) as u64);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -398,6 +399,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     if !view {
         calls::note(1, first, last, failed);
         calls::covered(first, last, start, end);
+    }
+    if !failed {
+        crate::runcopies::add(crate::runcopies::Of::AskedBytes, ((last - first) * PAGE) as u64);
     }
     let guarded = if failed {
         count = 0;
@@ -575,6 +579,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            crate::runcopies::add(crate::runcopies::Of::JournalLockUs, us);
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -596,6 +601,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
             let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            crate::runcopies::add(crate::runcopies::Of::JournalLockUs, us);
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -624,6 +630,8 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
             let g = lock.lock().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            let of = if which == 0 { crate::runcopies::Of::GuardsLockUs } else { crate::runcopies::Of::JournalLockUs };
+            crate::runcopies::add(of, us);
             if us >= 100 {
                 LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -688,6 +696,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// throughout.
 fn guard_view(start: usize, end: usize) -> Vec<usize> {
     let _zone = larp_tracy::zone_fine!("guards: guard a view");
+    crate::runcopies::add(crate::runcopies::Of::Guardings, 1);
+    crate::runcopies::add(crate::runcopies::Of::GuardedBytes, (end - start) as u64);
     install();
     let mut g = guards();
     let mut written = Vec::new();
@@ -1252,8 +1262,19 @@ static SPANS: Mutex<Spans> = Mutex::new(Spans {
 /// Told when a read or a change ends while a thread waits.
 static SPANS_LEFT: std::sync::Condvar = std::sync::Condvar::new();
 
+/// The spans' lock; a wait for it is counted for the run's lines
+/// (`crate::runcopies`).
 fn spans() -> std::sync::MutexGuard<'static, Spans> {
-    SPANS.lock().unwrap_or_else(|e| e.into_inner())
+    match SPANS.try_lock() {
+        Ok(s) => s,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let s = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            crate::runcopies::add(crate::runcopies::Of::SpansLockUs, started.elapsed().as_micros() as u64);
+            s
+        }
+    }
 }
 
 /// Waits until a read or a change ends (`what`: a read waiting, or a
@@ -1483,7 +1504,9 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         Span(id, true)
     };
     REMAPS[0].fetch_add(1, Relaxed);
-    REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    let waited = started.elapsed().as_micros() as u64;
+    REMAPS[1].fetch_add(waited, Relaxed);
+    crate::runcopies::add(crate::runcopies::Of::ChangeWaitUs, waited);
     Remapping {
         _held: held,
         since: std::time::Instant::now(),
@@ -1500,8 +1523,13 @@ pub struct Reading(#[allow(dead_code)] Span);
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
     let mut s = spans();
+    let mut waiting = None;
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
+        waiting.get_or_insert_with(std::time::Instant::now);
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
+    }
+    if let Some(since) = waiting {
+        crate::runcopies::add(crate::runcopies::Of::ReadingWaitUs, since.elapsed().as_micros() as u64);
     }
     Reading(s.read(at, end))
 }
@@ -1613,6 +1641,9 @@ fn install() {
         }
         let at = r.ExceptionInformation[1];
         let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
+        // For the run's lines (`crate::runcopies`): a write the guards
+        // take, from here until the block is open.
+        let taken = crate::runcopies::on().then(std::time::Instant::now);
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
@@ -1631,6 +1662,10 @@ fn install() {
             // The writer log takes the locks of the title's events: not
             // under the guards'.
             drop(g);
+            crate::runcopies::add(crate::runcopies::Of::Faults, 1);
+            if let Some(taken) = taken {
+                crate::runcopies::add(crate::runcopies::Of::FaultNs, taken.elapsed().as_nanos() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             #[cfg(feature = "diagnostics")]
@@ -1657,6 +1692,9 @@ fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
+        // The handler asks whether to time itself: the environment is read
+        // here, not in it.
+        crate::runcopies::on();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }
@@ -1756,6 +1794,10 @@ fn writable(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
+
+#[cfg(test)]
+#[path = "watch/journal_tests.rs"]
+mod journal_tests;
 
 /// Diagnostics: every call of the kernel's write watch by the page range it
 /// asked about, so the calls a report counts are named: each range by the

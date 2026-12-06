@@ -28,6 +28,11 @@ impl RunTimes {
         self.longest_us = self.longest_us.max(us);
     }
 
+    /// The times counted: the run's frames, less the first.
+    pub(crate) fn frames(&self) -> u64 {
+        self.frames
+    }
+
     /// The time `share` of the frames did not exceed, in milliseconds to a
     /// tenth (1000: a second or longer).
     fn at(&self, share: f64) -> f64 {

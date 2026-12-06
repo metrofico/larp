@@ -957,7 +957,13 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
+    // For the run's lines (`crate::runcopies`).
+    crate::runcopies::add(crate::runcopies::Of::SnapshotBytes, snaps.iter().map(|s| s.2 as u64).sum());
+    let started = crate::runcopies::on().then(std::time::Instant::now);
     wide(copy_jobs(snaps));
+    if let Some(started) = started {
+        crate::runcopies::add(crate::runcopies::Of::SnapshotNs, started.elapsed().as_nanos() as u64);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -2248,6 +2254,7 @@ impl Shadow {
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
+        crate::runcopies::add(crate::runcopies::Of::ComparedBytes, (to - from) as u64);
         let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
         BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
         BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
