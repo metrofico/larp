@@ -24,7 +24,9 @@ Primera sesión real (RTX 5070 Ti Laptop). Medido:
   `LARP_FMA_LEGACY` (ahora `1` la enciende) y
   `LARP_TEXTURE_DETILE_GPU_MB` (ahora `128` la enciende). Ninguno tenía
   prueba con contenido real; las tablas de las fases 0 y 4 dicen el
-  interruptor con su valor antiguo.
+  interruptor con su valor antiguo. **La fase 6 quitó `LARP_FMA_LEGACY`
+  del todo (era el pelo). Los bloques siguen con los dos apagados: su
+  causa no está establecida** (fase 6, con las pruebas que la deciden).
 - Sin explicar: un 4 % de frames de 50 a 100 ms sin espera de la capa.
 
 ## Cómo probar un build
@@ -55,7 +57,7 @@ toda la ejecución):
 | Cambio | Interruptor | Comprobado | Por medir con el juego |
 |---|---|---|---|
 | Decodificador de shaders contrastado con LLVM (8.294 candidatos, 146 diferencias aceptadas y anotadas en `crates/larp-shader/tests/llvm_oracle/known.txt`) | ninguno, es una prueba | Linux, en cada push | nada |
-| `v_fma_legacy_f32` y `v_fmac_legacy_f32` se traducen fusionadas, como las nombra LLVM para `gfx1030` (antes: producto y suma por separado) | `LARP_FMA_LEGACY=0` vuelve a lo anterior | la prueba contra LLVM (nombres); el resultado numérico no tiene prueba | diferencias de imagen entre las dos posiciones. Cambia la clave de la caché: los shaders se traducen de nuevo en el primer arranque |
+| **Quitado en la fase 6** (aclaraba el pelo al sol; no tenía prueba numérica). Era: `v_fma_legacy_f32` y `v_fmac_legacy_f32` se traducen fusionadas, como las nombra LLVM para `gfx1030` (antes: producto y suma por separado) | `LARP_FMA_LEGACY=0` vuelve a lo anterior | la prueba contra LLVM (nombres); el resultado numérico no tiene prueba | diferencias de imagen entre las dos posiciones. Cambia la clave de la caché: los shaders se traducen de nuevo en el primer arranque |
 | Línea de tirones con su causa | `LARP_HITCH_MS` (0 la apaga) | compila para Windows; sin prueba de ejecución | que las causas que nombra coincidan con lo que se ve |
 | Línea de tiempos de toda la ejecución | ninguno | prueba unitaria (`runtimes.rs`) | nada |
 | Build y pruebas en GitHub: Linux, dos builds de Windows en paralelo, pruebas de Windows, release al etiquetar `v*` | — | cada push | — |
@@ -775,7 +777,7 @@ título que graba ese draw**, y el frame espera.
 |---|---|---|---|
 | Línea `pipelines made by the title's threads in play ...` en el log de todos los builds, junto a la de peticiones: de los pipelines que creó un hilo del título con el juego ya en marcha, cuántos se cargaron con el blob de su entrada en disco, cuántos con un blob que aún estaba en la cola del escritor, cuántos se compilaron por no haber entrada, por rechazar el host el blob (con el código) o por estar dañada la entrada; de cada clase la cuenta, el total y el más largo. Y de ese tiempo: lectura de las entradas, la llamada de creación del host, `GetCachedBlob`, las root signatures, las traducciones y el resto (trabajo de la capa: el plan de enlaces y los hashes de los nombres). Lo que añade a cada creación: cuatro lecturas de reloj y unas sumas en una variable del hilo | ninguno: es una línea | compila para Windows; la prueba de abajo la escribe en la salida de GitHub con los números del adaptador por software | la línea entera de la siguiente sesión: dice por qué son 41 ms |
 | La línea de arranque de la lista de la fase 1 (`pipelines: of N graphics pipelines the draws of earlier runs asked for ...`) dice además cuántos pipelines de la lista no cupieron en el presupuesto y cuántos MB de blobs son | ninguno | compila; la aritmética es la de `created::drawn_within`, que ya tenía prueba | ese número, para decidir `LARP_PIPELINE_KEEP_MB` |
-| Pipelines creados por adelantado (`pipeline/make.rs`, `predict`): cuando un draw pide por primera vez un pipeline gráfico, los hilos de trabajo vuelven a crear desde sus blobs los pipelines liberados que se espera que pidan los draws siguientes, y los guardan aparte; el draw que llega se lo lleva sin esperar. Los que nadie pide se quedan dentro de un espacio acotado y se liberan los más antiguos para hacer sitio a los nuevos | `LARP_PIPELINE_AHEAD` (activo; `0` = como antes: solo crea el hilo cuyo draw pide). También apagado con `LARP_PIPELINE_KEEP_MB=0` o `LARP_PIPELINE_BLOBS=0` | GitHub, adaptador por software, en cada push: `released_pipelines_made_ahead_are_the_ones_first_draws_make_and_stay_within_their_room` (abajo), y dos pruebas unitarias del orden de la cola y del interruptor | la línea `pipelines made ahead of their first draw this run ...` y los segundos de `PipelineMake` en las líneas `hitch:`, con el interruptor en cada posición y la misma ruta |
+| Pipelines creados por adelantado (`pipeline/make.rs`, `predict`): cuando un draw pide por primera vez un pipeline gráfico, los hilos de trabajo vuelven a crear desde sus blobs los pipelines liberados que se espera que pidan los draws siguientes, y los guardan aparte; el draw que llega se lo lleva sin esperar. Los que nadie pide se quedan dentro de un espacio acotado y se liberan los más antiguos para hacer sitio a los nuevos | `LARP_PIPELINE_AHEAD` (**apagado desde la fase 6**; `1` lo enciende. Apagado = como antes: solo crea el hilo cuyo draw pide). También apagado con `LARP_PIPELINE_KEEP_MB=0` o `LARP_PIPELINE_BLOBS=0` | GitHub, adaptador por software, en cada push: `released_pipelines_made_ahead_are_the_ones_first_draws_make_and_stay_within_their_room` (abajo), y dos pruebas unitarias del orden de la cola y del interruptor | la línea `pipelines made ahead of their first draw this run ...` y los segundos de `PipelineMake` en las líneas `hitch:`, con el interruptor en cada posición y la misma ruta |
 
 ### Qué se predice, y por qué eso
 
@@ -934,3 +936,278 @@ Sin comprobar:
   lista conserva 64 MB menos que en la fase 1.
 - Drivers reales y vkd3d-proton: solo se ejecutó en WARP.
 - El build de diagnóstico compila; sus líneas extra no se ejecutaron.
+
+## Fase 6: los bloques en luces y sombras, y los pipelines que aún se compilan jugando
+
+Tras las sesiones del usuario con el juego (RTX 5070 Ti Laptop, build de
+`6b3098c`) quedaban dos problemas. Esta fase busca la causa de cada uno en
+el código, en el historial y en los logs y carpetas del PC del usuario
+(leídos por la sesión de Claude Code de ese PC), sin lanzar el título.
+
+### Problema 1: luces y sombras en bloques cuadrados
+
+**La causa no está establecida.** Lo que sigue es lo que se descartó con
+datos del PC del usuario (leídos por su sesión de Windows, sin lanzar el
+juego), lo que queda, y las pruebas que lo deciden, cada una una sola
+acción.
+
+Lo que se comparó: la instalación de upstream que el usuario ve bien
+(`v1.1.6`, su `BUILD.txt` dice `main c048b3a`; log `Larp\logs\play.log.err`)
+contra el fork (log `LarpFork\logs\larp-seriess-kbm-20261206-132730.log`,
+exe de `6b3098c`, con los dos cambios de imagen ya apagados).
+
+Descartado, con su evidencia:
+
+- **El salto del shader de sombras `191ecaed66eea3b1` en drivers NVIDIA
+  616-620** (`skip_nvidia_shadow_oom`, la regresión «blocky shadows» #1201
+  de upstream). Era la candidata de la primera mitad de esta fase, y no es:
+  el driver del usuario es **621.47** (`nvidia-smi`), fuera del rango, y los
+  dos logs tienen la misma línea `shader replaced hash="191ecaed66eea3b1"
+  ... blake3=d58e48652a41cc63`. Ninguno tiene `shader replacement skipped`.
+  Los dos commits de upstream que se trajeron por ella (`f41cf45`,
+  `56d48d4`) se quedan: con este driver no cambian nada (la sustitución
+  `-O3` de siempre) y son lo que upstream publica.
+- **Los otros shaders de sustitución.** Los `.dxil` comunes a las dos
+  carpetas son idénticos byte a byte, y cada log tiene una línea `shader
+  replaced` por cada archivo utilizable (85 y 86). Ningún programa deja de
+  traducirse en ninguno de los dos (`does not translate`, `not used`,
+  `refused`: 0 líneas de shaders).
+- **El traductor.** `git diff c048b3a HEAD -- crates/larp-shader/src` es
+  solo el cargador de WARP de una prueba.
+- **Draws tirados o vistas rechazadas**, que es lo que upstream pide mirar
+  para este síntoma (`docs/troubleshooting-and-crashes.md`, «Pixelated /
+  Blocky Shadows»): `dropped per frame: 0` en todas las líneas de los dos
+  logs; los WARN de vistas (`title slots past 606782 read a null slot`,
+  `unordered buffer view: the host would refuse it, left null`) son los
+  mismos en los dos. El fork no tiene ningún WARN ni ERROR que el oficial
+  no tenga; el oficial tiene 42 ERROR de `regions` y el fork 1.
+- **El modo de pantalla del lanzador** (`LARP_DISPLAY_MODE=borderless`):
+  solo cambia el estilo de la ventana tras crear la swap chain
+  (`host.rs`, `WM_APP_BORDERLESS`); la swap chain es de 3840x2160 en los
+  dos. La única diferencia que deja en el log es `tearing=false` (la swap
+  chain es mayor que el panel) contra `tearing=true`.
+- **Nuestras fases, leyendo el diff contra el `main` de upstream que se
+  mezcló** (`git diff 278e5ce^2 HEAD -- crates/larp-gpu/src`): en
+  `watch.rs`, `shadow.rs`, `safecopy.rs`, `vmcalls.rs`, `host.rs`
+  solo hay contadores y lecturas de reloj; los lectores de texturas (fase
+  1) tienen prueba byte a byte; los pipelines conservados son el mismo
+  objeto (prueba). Leer no es ejecutar: es «no se ve cómo», no «probado
+  que no».
+
+Lo que el log sí muestra distinto, y nadie había mirado: **las dos
+instalaciones nunca corrieron con los mismos ajustes.**
+
+| | Oficial (bien) | Fork (bloques) |
+|---|---|---|
+| Resolución de render (DLSS a 1920x1080) | 640x368 (`ultra performance`) 43 de sus 60 minutos; 960x544 12 min; 1120x624 solo 4 min, en menús | 1120x624 (`balanced`) toda la sesión |
+| Frames del título | 60 (`LARP_FRAME_RATE=60` del lanzador) | 30 (`frame_rate=30`, `desired_fps=30`) |
+| Ajustes del juego puestos por la capa | ninguno | `mirror_quality=medium`, `texture_streaming_quality=medium` (el del título: low), `ped_max_texture_quality=medium`, `ped_prop_max_texture_quality=medium`, `motion_blur=off` |
+| Partida | la suya (otro lugar y hora) | la suya |
+| Lanzador | `-skipToIIS`, `LARP_TRAINER=1`, `LARP_DS_TRIGGERS=1`, `LARP_PROMPTS=auto` | `borderless`, `LARP_PRELOAD_THREADS=high`, `mnk` |
+
+Las primeras sesiones del fork (104258, 104625) corrieron con todo por
+defecto, pero con los dos cambios de imagen encendidos; la única sesión
+con ellos apagados (132730) es la de la tabla. Así que hoy no hay ninguna
+pareja de sesiones que difiera solo en el exe.
+
+Candidatas que quedan, sin orden de certeza:
+
+1. **Los ajustes o la escena, no el código.** El título de la entrada de upstream
+   para este síntoma dice «Worse Above 1080p»; no dice por qué.
+2. **Los 70 commits de upstream entre `c048b3a` y el `main` mezclado**
+   (8.924 líneas en 95 archivos). Los que tocan lo que un pase de luces
+   por baldosas lee: `5b29228` (las barreras de UAV de los pases de ray
+   tracing pasan de «todas» a las de un recurso, y el barrido de cada 5 s
+   ya no espera a la tarjeta), `a7b8618` (cada búfer se sube una vez por
+   envío y no por lista), `dfd23d1`/`eab4d21` (el tipo de las vistas
+   nulas), `a582c51` y `b5cc12a` (`shadow.rs`), `9d68c33` (vistas
+   preparadas). Ninguno se pudo señalar leyendo.
+3. **`0aa7934094794dbf`**, el único shader que el oficial sustituye y el
+   fork traducía. Es `CS_FormulaOperation` (las expresiones del grafo de
+   animación), no un pase de luces: poco probable. Ya está igualado
+   (abajo).
+4. Nuestras fases, por algo que el diff no deja ver.
+
+| Cambio | Interruptor | Comprobado | Por mirar con el juego |
+|---|---|---|---|
+| Las tres fuentes que el paquete `v1.1.6` de upstream tiene y `main` no, tomadas tal cual de su commit `44b6a8d` (ramas `amd-test`, `linux-test`, `amd-v1.1.8`): `0aa7934094794dbf.compute.hlsl` y los `.interface` de `6871d6e4b3ac9a10` y `926c46bab3b86bd6`. Nada más de ese commit: ni su `lower.rs` ni su `shader_replace.rs` (el exe del `v1.1.6` lee esos archivos sin ellos; el nuestro es el mismo lector). Con esto el fork sustituye los mismos 86 programas que la instalación que se ve bien. Los dos `.interface` solo se usan si el programa no traduce, y traduce: no cambian nada | no hay interruptor por shader: para volver a la traducción, borrar `0aa7934094794dbf.compute.dxil` de `bin\shader-replace` y de su `heap-2097152` | PC del usuario (`cargo build --release -p larp`, 80 s): `target\shader-replace` tiene todo lo que tiene la carpeta del `v1.1.6`; `0aa7934094794dbf.compute.dxil` sale **idéntico byte a byte** al del paquete en los dos tamaños de heap (SHA-256 `2b648af9...` y `ca5af60a...`), los dos `.interface` también, y los otros 172 `.dxil` comunes siguen idénticos. La imagen no se comprobó | En el log, `shader replacements: folder read ... usable=86 ... with_interface=7` y una línea `shader replaced hash="0aa7934094794dbf"`. En la imagen: las caras (es el shader de la animación facial). Y si los bloques siguen |
+| `docs/launchers/PRUEBA-fork-como-el-oficial.bat`: lanza el `larp.exe` del fork con una copia de los datos de la instalación oficial (ajustes de la capa, ajustes del juego y partida; la copia va a `prueba-oficial\data`, la carpeta oficial solo se lee) y con las variables y argumentos de su `launch.ps1`. Usa la caché y los shaders del fork | — | PC del usuario, en seco y sin el juego (un `larp.exe` de pega en una carpeta de `target`): sin errores de sintaxis; copia los 12 archivos de `Larp\data` con sus tamaños; al programa le llegan solo las 11 variables del `launch.ps1` oficial (una `LARP_DISPLAY_MODE` puesta a mano en la consola se borra). Con el título no se ejecutó | Abajo |
+| Traídos de upstream con `git cherry-pick -x`: `f41cf45` (`LARP_DXC_JOBS`) y `56d48d4` (el salto de `191ecaed66eea3b1` solo para RTX 50 con driver 616-620, y ahí con la variante `-Od` de `bin\shader-replace\nvidia-od\`) | `LARP_NVIDIA_SHADOW_REPLACE` (`1`/`o3`, `od`, `0`) | las dos pruebas unitarias de upstream; el paso `Package` exige el archivo | Nada con el driver 621.47. Si el driver baja a 616-620: la línea `shader replacement using -Od variant` |
+| El paso `Package` del workflow falla si a una fuente de `shaders/replace` le falta su `.dxil` (los dos tamaños de heap y los `-Od`), su `.views` o su `.interface`, o si la carpeta tiene un archivo que ninguna fuente produce | — | en cada push | — |
+| `LARP_FMA_LEGACY` quitado del todo: `lower.rs`, `opcodes.rs` y `lib.rs` vuelven a ser los archivos de upstream | ya no existe | Linux: las pruebas de `larp-shader`, el oráculo de LLVM y `dxil-spirv`. Y los 745 programas de la prueba `dxil_spirv` (incluidos los tres de multiplicación-suma) dan el mismo DXIL, byte a byte, traducidos por `6b3098c` con el interruptor sin definir y por este árbol | El pelo al sol ya se veía bien con `6b3098c` |
+
+**Las pruebas que deciden, en este orden. Cada una es una acción.** Mirar
+siempre el mismo sitio y a la misma hora del juego: una pared o el suelo
+con sombra de un edificio y luces de farolas.
+
+1. *Sin tocar nada del fork:* abrir la instalación **oficial** como
+   siempre y, en F10, poner `upscaler_mode` en `balanced` y `frame_rate` en
+   30 (lo que usó el fork). Si aparecen los bloques, es el ajuste y no el
+   código: fin.
+2. Tras actualizar el fork (abajo), jugar con el lanzador de siempre. Si
+   los bloques ya no están, era `0aa7934094794dbf`.
+3. Doble clic en `PRUEBA-fork-como-el-oficial.bat` (copiarlo junto a los
+   otros lanzadores): el fork con la partida y los ajustes del oficial.
+   - Imagen bien: el código del fork dibuja bien en las condiciones del
+     oficial. Sin salir, en F10 pasar a `balanced` y luego a 30 frames: el
+     cambio que traiga los bloques es la causa.
+   - Bloques: es el código. Lo siguiente es saber si es de upstream o
+     nuestro: instalar el `v1.1.10` oficial (nuestro `main` mezclado más 23
+     commits) en otra carpeta y mirar el mismo sitio. Con bloques ahí es
+     de upstream, y se busca entre los commits de la candidata 2; sin
+     ellos es nuestro, y se busca fase por fase.
+
+Qué produce ahora el build en `target\shader-replace`: **245 archivos**
+(contado en el PC del usuario): los 243 del paquete `v1.1.6` de upstream,
+todos, más `nvidia-od\191ecaed66eea3b1.compute.dxil` y
+`nvidia-od\heap-2097152\191ecaed66eea3b1.compute.dxil`. Hay que copiar la
+carpeta entera con sus subcarpetas (`heap-2097152`, `nvidia-od`).
+
+Recompilar tras actualizar: los shaders se traducen todos de nuevo (se
+tocó `crates/larp-shader/src` en `d3a7ce2`), pero el DXIL de cada
+traducción es el mismo que escribía `6b3098c` (fila de arriba), que es el
+exe con el que se llenó la caché de la última sesión: los blobs de los
+pipelines se encuentran por su nombre. Se compila uno: el pipeline de
+cómputo de `0aa7934094794dbf`. La última vez el arranque tardó 13 minutos
+porque además compiló 10.077 pipelines (`created_without_blob=10077`);
+esta vez esa cifra, en la línea `pipelines: every queued one is made, the
+title gets its input`, debe ser de unidades, y el arranque más corto que
+aquel. Cuánto exactamente no se midió: la traducción sola no tiene línea
+propia en ese log.
+
+No se hizo, y por qué:
+
+- Dar una causa. Con los datos de hoy sería elegir una candidata.
+- Mezclar otra vez el `main` de upstream (75 commits por delante): cada
+  merge es una tanda de cambios que el usuario tendría que volver a
+  validar, y ninguno de esos commits dice arreglar esto.
+- Traer el resto de `44b6a8d` (su `lower.rs`, sus cambios a otros cinco
+  shaders): es de otra rama, cambia la traducción, y el exe que se ve bien
+  no lo tiene.
+- Revertir `5b29228` u otro commit de upstream a ciegas: cambiaría la
+  imagen o los tirones sin evidencia de cuál es.
+- Cambiar el lanzador `3-Play-SeriesS-KBM.bat`: ninguna de sus variables
+  toca el camino de la imagen.
+
+### Problema 2: pipelines compilados desde cero en mitad del juego
+
+Medido (sesión de 87.077 frames): 24 pipelines compilados por hilos del
+título sin entrada en disco, 18,1 s, el más largo 2,2 s; 3,3 s de ese
+tiempo traduciendo shaders. Todos `[mesh, pixel]`. La sesión anterior: 3.
+
+Qué se descartó leyendo el código:
+
+- **Que el arranque se salte un pipeline por un blob de otra traducción.**
+  El nombre del blob (`blobs::name`) es el hash del DXIL de la traducción
+  de esta ejecución, de la firma raíz y del estado; el salto
+  (`unless_on_disk`) ocurre dentro de `HostPipeline::new`, con ese nombre
+  ya calculado. Tras retraducir, un nombre viejo no coincide con nada.
+- **Que un pipeline del título sean varios del host** y el salto del
+  primero deje otro sin crear: cada uno es un solo objeto del host.
+
+Qué queda, y es lo que encaja con «traducciones en el draw»:
+
+- **Variantes de máscara de quad que ninguna ejecución había pedido.** El
+  título dice que un draw deja fuera píxeles de cada quad (objetos que
+  aparecen o desaparecen con un tramado) solo en ese draw
+  (`draw.rs`, `quad_pipeline`). La variante es otro pipeline, con otra
+  traducción del shader de píxeles; no está en ninguna lista hasta que un
+  draw la pide (`created::note_quad`), así que su primera petición traduce
+  y compila con el frame parado. Upstream decidió no crearlas todas al
+  arranque (serían otras ~85.000; `listed()`).
+- Pipelines que el título crea por primera vez jugando y la lista no
+  tenía («tens more in minutes of play», `created.rs`).
+
+**¿Una retraducción deja sin efecto lo que `quad-pipelines.txt` dio al
+siguiente arranque?** No. La sesión de los 24 fue la primera tras
+retraducir (el exe de `6b3098c` cambió el DXIL de los shaders con
+multiplicación-suma), y se miró si las variantes ya apuntadas tuvieron que
+compilarse otra vez en su draw:
+
+- Las listas nombran cada pipeline por los hashes del título y su estado
+  (`make::key_of`, `quad_key`), no por la traducción. Lo que cambia al
+  retraducir es el nombre del blob, y entonces el arranque compila en vez
+  de cargar, pero **en los hilos de trabajo y antes de dar el control al
+  jugador**: `listed()` encola cada creación apuntada y su variante
+  apuntada, haya o no blob.
+- El log de esa sesión lo confirma: `those of the title's creations in
+  earlier runs are queued listed=88512 queued=88512 quad_mask_variants=261`
+  y, 13 minutos después, `every queued one is made, the title gets its
+  input made=88776 loaded_with_blob=2727 skipped_with_blob=75972
+  created_without_blob=10077`. Las 10.077 compilaciones de la retraducción
+  se hicieron ahí, no jugando; la cola no volvió a crecer.
+- Luego los 24 no estaban en ninguna lista: son de las dos clases de
+  abajo. Que fueran 24 y no 3 no lo explica la retraducción; lo dirá la
+  línea nueva.
+
+Las dos clases **ya quedan apuntadas para el siguiente arranque**
+(`quad-pipelines.txt`, `created-pipelines.bin`): cada una se paga una vez
+por instalación, y más en una sesión larga por zonas nuevas, que es lo que
+separa 24 de 3. No es un hueco de la lista. Cuál de las dos fueron los 24
+no se puede saber sin el log nuevo.
+
+| Cambio | Interruptor | Comprobado | Por mirar con el juego |
+|---|---|---|---|
+| La línea `pipelines made by the title's threads in play` dice además, de los compilados y de los cargados con blob, cuántos eran de cada clase: variante que ninguna ejecución había pedido, variante que la lista tenía, creación del título que la lista no tenía, listado al que ningún hilo de trabajo había llegado, y creado en el arranque y liberado. También cuántas variantes nuevas eran de un pipeline conservado desde el arranque (lo que habría acertado crear sus variantes por adelantado), y los tiempos por partes separados para cargas y para compilaciones. La línea `a draw or dispatch waited for its pipeline in play` dice si era una variante | ninguno: son líneas | `kept_tests.rs` en GitHub escribe la línea | La línea entera de la siguiente sesión |
+| Un draw puede no esperar a su variante de máscara de quad: la crea un hilo de trabajo y entre tanto el draw se dibuja entero con el pipeline base (lo que `draw.rs` ya hace mientras una variante se crea) | `LARP_PIPELINE_QUAD_WAIT` (`1`, espera como siempre; **`0` no espera: por probar con el juego**) | `kept_tests.rs`: con el interruptor apagado la primera petición no espera ni crea, un hilo de trabajo la crea y es el mismo pipeline que recibe una petición que espera; la variante queda en la lista del siguiente arranque | Con `0`: los segundos de `PipelineMake` en la última línea `hitch:` y, en la imagen, objetos que aparecen o se desvanecen mostrándose enteros durante un instante la primera vez. Solo merece la pena si la línea de arriba dice que lo compilado eran variantes |
+| Prueba nueva, sin cambio de código: el arranque tras una retraducción. En `kept_tests.rs`: una creación apuntada con su registro, su variante pedida en un draw, las listas guardadas, **todas las entradas de blobs borradas** (un nombre que ninguna entrada tiene es lo que deja una retraducción) y los pipelines del proceso olvidados; `listed()` encola la creación y su variante, los hilos de trabajo compilan las dos (2 sin blob, 0 con blob), y el primer draw de la variante la encuentra hecha: no espera, no crea, y recibe el mismo pipeline que el draw de la primera ejecución | — | PC del usuario, en la RTX 5070 Ti: `LARP_SHADER_REPLACE=0 cargo test -p larp-gpu --lib pipelines_kept_for_earlier_runs_draws_are_the_ones_first_draws_make_and_are_not_waited_for -- --ignored --test-threads=1 --nocapture`, `ok` en 0,39 s; su log: `those of the title's creations in earlier runs are queued listed=1 queued=1 quad_mask_variants=1`. La primera versión de la prueba falló ahí (su registro no llevaba los shaders); corregida en `54a6396`. También en GitHub, con WARP, en cada push | — |
+| La creación por adelantado de la fase 5 queda apagada | `LARP_PIPELINE_AHEAD` (`0`; `1` la enciende) | la prueba de la fase 5 sigue corriendo con el interruptor forzado | Nada: acertó 12 de 2.510, 1 de 2.419 y 53 de 4.976 encolados, reteniendo de 200 a 320 MB |
+
+La carga de un blob que tardó 699 ms (53 cargas, 1.450 ms): la lectura de
+las entradas y su hash sumaron 90,9 ms entre las 77 creaciones, así que
+esos 699 ms no son nuestra lectura; son la llamada del driver o una
+traducción. La línea nueva separa las partes de las cargas.
+
+### El tirón de 2,2 a 2,6 s al entrar al mundo
+
+Sin arreglo, a propósito: no se sabe qué es. Lo que cambió es lo que dice
+el log.
+
+| Cambio | Interruptor | Comprobado | Por mirar con el juego |
+|---|---|---|---|
+| La línea que cierra un tirón nombra la espera más larga vista **durante todo el tirón** (el hilo vigilante mira cada 100 ms mientras dura), con sus ms. Antes solo se miraba una vez, a los 500 ms: una espera que empezara después no salía | `LARP_HITCH_MS` | compila para Windows; sin prueba de ejecución | `hitch: a frame began after N ms, longest wait of ours for X (M ms of it seen)` |
+| Las dos llamadas a la librería que crean la «feature» de DLSS y la de generación de frames quedan anotadas en el hilo que las hace (`FeatureMake`). El log las muestra 1 o 2 s antes del primer frame del mundo en todas las sesiones | ninguno | compila para Windows | Si el tirón de la entrada sale como `FeatureMake`, es eso (argumento 0: DLSS; 1: generación de frames), y el siguiente paso sería crearlas antes o fuera de ese hilo. Si sigue «no wait of ours», no lo es |
+
+Comprobado en el PC del usuario al cerrar la fase (commit `54a6396`, GPU
+real, sin `LARP_WARP*`, `larp.exe` sin correr):
+
+- `cargo build --release -p larp`: bien, 80 s.
+- `cargo test --workspace --no-fail-fast`: bien, 29 s (larp 29, larp_core
+  17, larp_formats 38, larp_game 61, larp_gpu 123, larp_hle 97,
+  larp_loader 3, larp_shader 6; ningún fallo).
+- Las pruebas sobre el dispositivo de la capa, como las corre el workflow:
+  la de pipelines conservados (arriba); la de creación por adelantado
+  (`released_pipelines_made_ahead_...`, `ok`); y con
+  `LARP_TEXTURE_DETILE_GPU_MB=128` las cinco de
+  `every_rebound_stride_table...`, `wait32_mask...`,
+  `page_boundary_shader_cache...`, `a_burst_of_unread_uploads...` y
+  `uploads_detiled_on_the_card...` (`5 passed`; la tarjeta reordenó 546
+  subidas en 4.617 dispatches, iguales a las de la CPU).
+
+Sin comprobar en esta fase:
+
+- La imagen, en ningún caso: nada de esto se ejecutó con el título.
+- La causa de los bloques (problema 1).
+- Qué clase eran los 24 pipelines compilados.
+- `LARP_PIPELINE_QUAD_WAIT=0` con el título.
+- Cuánto tarda el arranque que retraduce sin compilar.
+
+### Qué mandar de la siguiente sesión
+
+Del log de `LarpFork\logs` (o `larp.exe zip-logs`):
+
+- `shader replacements: folder read ...` (debe decir `usable=86
+  with_interface=7`) y la línea `shader replaced hash="0aa7934094794dbf"`.
+- `pipelines: every queued one is made, the title gets its input ...` con
+  su hora y la hora de la primera línea del log (cuánto tardó el arranque
+  y cuántos compiló).
+- La última `pipelines made by the title's threads in play ...` entera
+  (ahora dice de qué clase era cada compilado) y la última `pipelines
+  asked for by draws and dispatches this run ...`.
+- Todas las líneas `hitch:` y las `a draw or dispatch waited for its
+  pipeline in play`.
+- La última `times between presents over the run`.
+- De las pruebas del problema 1: qué se vio en cada una (bloques sí o no,
+  en qué sitio), y el log de la de `PRUEBA-fork-como-el-oficial.bat`
+  (`larp-PRUEBA-oficial-*.log`), con sus líneas `DLSS: feature made
+  render=...` y `settings ...`.
