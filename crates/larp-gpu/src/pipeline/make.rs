@@ -2119,7 +2119,10 @@ fn listed() {
         // Behind this install's own lists, those of the seed list
         // (`super::created::seed`): what it names that the own lists lack,
         // within what they leave. Not read where nothing is kept.
-        let seed = if keep_budget() == 0 { None } else { super::created::seed() };
+        let (seed, seed_from) = match if keep_budget() == 0 { None } else { super::created::seed() } {
+            Some((seed, from)) => (Some(seed), from),
+            None => (None, ""),
+        };
         let (seed_drawn, seed_quads) = super::created::seed_behind(seed.as_ref(), &drawn, &with_variant);
         let (seeded, seeded_bytes) = super::created::drawn_within(&seed_drawn, for_list - wanted_bytes);
         with_variant.extend(seed_quads.iter().cloned());
@@ -2192,11 +2195,12 @@ fn listed() {
         }
         if let Some(seed) = &seed {
             tracing::info!(
-                "pipelines: the seed list names {} graphics pipelines draws asked for and {} with a quad mask variant \
-                 ({} of its lines passed over); {} and {} of them are not in this install's own lists, and {} of \
+                "pipelines: the seed list ({}) names {} graphics pipelines draws asked for and {} with a quad mask \
+                 variant ({} of its lines passed over); {} and {} of them are not in this install's own lists, and {} of \
                  those are made now and kept as its own are ({} MB of blobs by the seed's sizes, within what the own \
                  list leaves of LARP_PIPELINE_KEEP_MB). One the title has not created yet is made and kept when it \
                  is. LARP_PIPELINE_SEED=0 reads none",
+                seed_from,
                 seed.drawn.len(),
                 seed.quads.len(),
                 seed.passed_over,

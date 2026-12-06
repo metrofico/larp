@@ -242,7 +242,7 @@ fn quad_mask_variants_made_at_the_start_and_seeded_pipelines_are_the_ones_first_
     // SAFETY: the test is alone in its process (the workflow runs it so),
     // and the layer's threads read the variable only in `listed`, below.
     unsafe { std::env::set_var("LARP_PIPELINE_SEED", &seed_file) };
-    assert_eq!(created::seed().as_ref(), Some(&seed));
+    assert_eq!(created::seed().map(|(seed, _)| seed).as_ref(), Some(&seed));
     VARIANTS_IN_TEST.store(VARIANTS_KEPT + 1, Ordering::Relaxed);
     *SHARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LISTED_QUEUED.store(false, Ordering::Relaxed);

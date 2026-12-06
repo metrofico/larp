@@ -2,7 +2,8 @@
 //! pipelines the draws of some install's runs asked for, and of those a
 //! quad mask variant was asked of, in one text file that can be carried to
 //! another install (`larp pipeline-seed` writes it, `larp-gpu`'s
-//! `pipeline::created` reads it at the start).
+//! `pipeline::created` reads it at the start), and one such file is built
+//! into the executable ([`built_in`]).
 //!
 //! An install's own lists (`drawn-pipelines.txt`, `quad-pipelines.txt` in
 //! its pipeline cache) start empty, and every first draw of its first run
@@ -31,6 +32,19 @@ pub const MOST: usize = 1 << 15;
 /// The most bytes of a file a reader takes: [`MOST`] lines of each kind
 /// are under 3 MB.
 pub const BYTES_MOST: u64 = 4 << 20;
+
+/// The seed this build carries (`crates/larp-core/seed/pipeline-seed.txt`,
+/// written by `larp pipeline-seed` from the lists of an install that was
+/// played): what a start reads where no file is beside the executable and
+/// `LARP_PIPELINE_SEED` names none, so that an install with no runs of its
+/// own starts with what the draws of that other install asked for. Keys
+/// and sizes only, as any seed: nothing of the title's.
+const BUILT_IN: &str = include_str!("../seed/pipeline-seed.txt");
+
+/// [`BUILT_IN`]'s seed; `None` if it names nothing.
+pub fn built_in() -> Option<Seed> {
+    parse(BUILT_IN).filter(|seed| !seed.drawn.is_empty() || !seed.quads.is_empty())
+}
 
 /// What a seed holds.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -122,6 +136,18 @@ mod tests {
 
     fn key(n: u32) -> String {
         format!("{n:032x}")
+    }
+
+    /// What is committed as the build's seed is a seed and nothing else:
+    /// its first line, then only keys with sizes and keys, none twice and
+    /// none past what a reader takes.
+    #[test]
+    fn the_built_in_seed_is_a_seed_with_no_line_passed_over() {
+        let seed = parse(BUILT_IN).expect("the built-in seed's first line");
+        assert_eq!(seed.passed_over, 0);
+        assert_eq!(text(&seed), BUILT_IN.replace("\r\n", "\n"));
+        assert!(BUILT_IN.len() as u64 <= BYTES_MOST);
+        assert_eq!(built_in().is_some(), BUILT_IN.lines().count() > 1);
     }
 
     #[test]

@@ -467,25 +467,38 @@ pub(crate) fn drawn_within(drawn: &[(String, u64)], budget: u64) -> (HashSet<Str
     (kept, sum)
 }
 
-/// The seed list, if this start reads one (`larp_core::pipeline_seed`):
-/// the drawn pipelines and those with a quad mask variant of another
-/// install's lists, which `make::listed` takes behind this install's own.
-/// The file is `pipeline-seed.txt` beside the executable, or the one
-/// `LARP_PIPELINE_SEED` names; `LARP_PIPELINE_SEED=0` reads none, and so
-/// does a start with no such file. A file that is too long, is not text or
-/// has another first line is said and not used: the start goes on without.
-pub(crate) fn seed() -> Option<larp_core::pipeline_seed::Seed> {
+/// The seed list, if this start reads one (`larp_core::pipeline_seed`),
+/// and where it is from: the drawn pipelines and those with a quad mask
+/// variant of another install's lists, which `make::listed` takes behind
+/// this install's own. The file `LARP_PIPELINE_SEED` names, and nothing
+/// else where it names one (`0` reads none); else `pipeline-seed.txt`
+/// beside the executable; else, with no such file, the seed built into the
+/// executable (`larp_core::pipeline_seed::built_in`). A file that is too
+/// long, is not text or has another first line is said and not used: the
+/// start goes on without a seed.
+pub(crate) fn seed() -> Option<(larp_core::pipeline_seed::Seed, &'static str)> {
     let exe = std::env::current_exe().ok();
-    let named = std::env::var_os("LARP_PIPELINE_SEED");
-    let path = larp_core::pipeline_seed::file(named.as_deref(), exe.as_deref().and_then(Path::parent))?;
-    match read_seed(&path) {
-        Ok(seed) => seed,
-        Err(why) => {
-            tracing::warn!(file = %path.display(), why, "pipelines: the seed list is not used");
+    let named = std::env::var_os("LARP_PIPELINE_SEED").filter(|v| !v.is_empty());
+    let path = larp_core::pipeline_seed::file(named.as_deref(), exe.as_deref().and_then(Path::parent));
+    let read = path.as_deref().map(read_seed);
+    match read {
+        Some(Ok(Some(seed))) => Some((seed, if named.is_some() { "the file LARP_PIPELINE_SEED names" } else { FROM_BESIDE })),
+        Some(Err(why)) => {
+            let file = path.as_deref().map(Path::display);
+            tracing::warn!(file = ?file, why, "pipelines: the seed list is not used");
             None
         }
+        // No file beside the executable, and the variable names none (it
+        // says to read none, or names a file there is not, where it is set).
+        // (A test's install has no lists but its own.)
+        Some(Ok(None)) | None if named.is_none() && !cfg!(test) => {
+            larp_core::pipeline_seed::built_in().map(|seed| (seed, "built into the executable"))
+        }
+        Some(Ok(None)) | None => None,
     }
 }
+
+const FROM_BESIDE: &str = "pipeline-seed.txt beside the executable";
 
 /// The seed of the file at `path`; `Ok(None)` if there is no such file.
 fn read_seed(path: &Path) -> Result<Option<larp_core::pipeline_seed::Seed>, String> {
