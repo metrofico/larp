@@ -12998,6 +12998,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             self.run.line();
+            crate::texevents::drain_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -980,6 +980,151 @@ fn send_late(late: &Arc<Late>) {
         let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
     }
 }
+
+/// What a drain found unread, for its readers ([`read_at_drain`]): each
+/// takes the next one no reader has taken.
+struct Unread {
+    lates: Vec<Arc<Late>>,
+    next: AtomicUsize,
+}
+
+impl Unread {
+    /// Reads and detiles those it takes, until none is left; how many.
+    fn read(&self) -> u64 {
+        let mut read = 0;
+        while let Some(late) = self.lates.get(self.next.fetch_add(1, Relaxed)) {
+            read_late(late, true);
+            read += 1;
+        }
+        read
+    }
+}
+
+/// The most tiled bytes of an upload a drain shares with its readers: a
+/// reader keeps the buffer of the largest it read ([`READ`]), so each of
+/// theirs stays under this. A larger upload is read by the drain's thread,
+/// as before.
+const SHARED_MOST: usize = 16 << 20;
+
+/// The drains' reads since the start: the drains that read, the uploads
+/// they read and those uploads' tiled bytes, the microseconds the drains
+/// took over it and the longest of them, and the uploads the drain readers
+/// took. Said by [`drain_line`].
+static DRAIN_READS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// How many threads read at a drain what the texture thread has not
+/// reached: `LARP_TEXTURE_READERS` (1 to 8; 1: the drain's own thread
+/// alone, as before), else a quarter of the logical processors, 4 at most.
+fn drain_readers() -> usize {
+    static READERS: OnceLock<usize> = OnceLock::new();
+    *READERS.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        parse_drain_readers(std::env::var("LARP_TEXTURE_READERS").ok().as_deref(), logical)
+    })
+}
+
+fn parse_drain_readers(raw: Option<&str>, logical: usize) -> usize {
+    raw.and_then(|n| n.trim().parse::<usize>().ok()).map_or((logical / 4).clamp(1, 4), |n| n.clamp(1, 8))
+}
+
+/// Reads and detiles the uploads a drain found `unread`, with `readers`
+/// threads: the drain's and the drain readers', threads of ours that take
+/// uploads from the same list ([`Unread`]). All of them are read when it
+/// returns, as when the drain reads them one after the other (`readers`
+/// 1): which thread read an upload changes nothing of it ([`read_late`],
+/// which the texture thread and a drain already run side by side), and
+/// the uploads go out in the queue's order whoever read them.
+///
+/// A submission waited here for every upload the texture thread had not
+/// reached, read one by one on its own thread (`Doing::TextureRead` in
+/// the hitch lines): where the title streams, a frame's events are more
+/// than one thread reads in that frame.
+fn read_at_drain(unread: Vec<Arc<Late>>, readers: usize) {
+    let began = std::time::Instant::now();
+    let count = unread.len() as u64;
+    let bytes: u64 = unread.iter().map(|late| late.shape.size as u64).sum();
+    if readers <= 1 {
+        for late in &unread {
+            read_late(late, true);
+        }
+    } else {
+        let (shared, own): (Vec<_>, Vec<_>) = unread.into_iter().partition(|late| late.shape.size <= SHARED_MOST);
+        let shared = Arc::new(Unread { lates: shared, next: AtomicUsize::new(0) });
+        // (One upload is no work to share.)
+        for reader in told_readers(readers - 1).iter().take(shared.lates.len().saturating_sub(1)) {
+            let _ = reader.lock().unwrap_or_else(|e| e.into_inner()).send(shared.clone());
+        }
+        for late in &own {
+            read_late(late, true);
+        }
+        shared.read();
+        // Those a drain reader took and is still in are waited for, and one
+        // it took and has not begun is read here ([`read_late`]): nothing
+        // is left to a reader when the drain goes on.
+        for late in &shared.lates {
+            read_late(late, true);
+        }
+    }
+    let us = began.elapsed().as_micros() as u64;
+    for (n, add) in [1, count, bytes, us].into_iter().enumerate() {
+        DRAIN_READS[n].fetch_add(add, Relaxed);
+    }
+    DRAIN_READS[4].fetch_max(us, Relaxed);
+}
+
+/// The drain readers ([`read_at_drain`]), `most` of them started at the
+/// first drain that shares its reads; like the texture thread they are the
+/// layer's for the rest of the run.
+fn told_readers(most: usize) -> &'static [Mutex<std::sync::mpsc::Sender<Arc<Unread>>>] {
+    static READERS: OnceLock<Vec<Mutex<std::sync::mpsc::Sender<Arc<Unread>>>>> = OnceLock::new();
+    READERS.get_or_init(|| {
+        let reader = |i: usize| {
+            let (send, receive) = std::sync::mpsc::channel::<Arc<Unread>>();
+            let work = move || {
+                crate::host::frame_thread();
+                for unread in receive {
+                    DRAIN_READS[5].fetch_add(unread.read(), Relaxed);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-drain-{i}")).spawn(work) {
+                Ok(_) => Some(Mutex::new(send)),
+                Err(e) => {
+                    tracing::warn!("texture events: a drain reader not started, the drain's thread reads its share: {e}");
+                    None
+                }
+            }
+        };
+        (0..most).filter_map(reader).collect()
+    })
+}
+
+/// The run's line of the drains' reads so far, said with the times
+/// between presents if it changed (`host`, the frame meter): the last such
+/// line of a log is the run's. Two runs of the same scene with
+/// `LARP_TEXTURE_READERS` at 1 and not are compared by it.
+pub(crate) fn drain_line() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let read = |n: usize| DRAIN_READS[n].load(Relaxed);
+    if SAID.swap(read(0), Relaxed) == read(0) {
+        return;
+    }
+    tracing::info!(
+        "texture events: submissions read {} uploads the texture thread had not reached ({} MB as the title holds \
+         them) in {} drains, {:.1} ms in all, the longest {:.1} ms; {} of them were read by the drain readers \
+         (LARP_TEXTURE_READERS {})",
+        read(1),
+        read(2) >> 20,
+        read(0),
+        read(3) as f64 / 1e3,
+        read(4) as f64 / 1e3,
+        read(5),
+        drain_readers(),
+    );
+}
+
+#[cfg(test)]
+#[path = "texevents/drain_tests.rs"]
+mod drain_tests;
 
 struct Arena {
     buffer: ID3D12Resource,
@@ -3617,6 +3762,11 @@ pub(crate) struct Drained {
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
+    take_reading(drain_readers())
+}
+
+/// [`take`], its unread uploads read by `readers` threads ([`read_at_drain`]).
+fn take_reading(readers: usize) -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -3640,9 +3790,7 @@ pub(crate) fn take() -> Option<Drained> {
         });
         if !unread.is_empty() {
             let _noted = crate::stall::doing(crate::stall::Doing::TextureRead, unread.len() as u64);
-            for late in &unread {
-                read_late(late, true);
-            }
+            read_at_drain(unread, readers);
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
