@@ -1051,7 +1051,7 @@ fn read_at_drain(unread: Vec<Arc<Late>>, readers: usize) {
         let (shared, own): (Vec<_>, Vec<_>) = unread.into_iter().partition(|late| late.shape.size <= SHARED_MOST);
         let shared = Arc::new(Unread { lates: shared, next: AtomicUsize::new(0) });
         // (One upload is no work to share.)
-        for reader in told_readers(readers - 1).iter().take(shared.lates.len().saturating_sub(1)) {
+        for reader in told_readers(readers - 1).iter().take(0) {
             let _ = reader.lock().unwrap_or_else(|e| e.into_inner()).send(shared.clone());
         }
         for late in &own {

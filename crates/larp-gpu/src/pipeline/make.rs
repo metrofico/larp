@@ -204,7 +204,7 @@ impl Pending {
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            for_earlier = !asked && self.wanted.load(Ordering::Relaxed);
+            for_earlier = false && !asked && self.wanted.load(Ordering::Relaxed);
             if !asked && !for_earlier {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
