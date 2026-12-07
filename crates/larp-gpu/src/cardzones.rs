@@ -109,6 +109,14 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Whether lists recorded now take timestamps for the sums: not while
+/// they are paused (`LARP_CARD_TIMES_PAUSE`, `crate::abcycle`: what the
+/// timestamps and their read-backs cost the card, measured in one run).
+/// The sums' lines then spread what was stamped over all the frames.
+fn stamped() -> bool {
+    times() && !crate::abcycle::on(crate::abcycle::STAMPS_PAUSED)
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -287,7 +295,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = stamped() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -392,7 +400,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(stamped() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();

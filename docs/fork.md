@@ -3866,3 +3866,246 @@ el procesador; no dice nada de esta cola.
 - **Leer Mesa 26.3.1**: se leyó `main`; `gitlab.freedesktop.org` no es
   alcanzable desde aquí.
 - **Windows**: sin sesión en esta fase.
+
+## Fase 17: qué hay detrás del recuento de pases y barreras, y una partida que se mide sola
+
+Encargo: con el recuento de la fase 16 ya medido (RX 9060 XT, RADV GFX12,
+build `8cea830`, `LARP_CARD_TIMES=1 LARP_HOST_PASSES=1`, 11.320 draws,
+40,7 ms por frame), decir de quién es cada número, qué parte es artefacto
+de medir y qué se puede quitar. Requisito añadido a mitad de fase: **el
+usuario no vuelve a abrir y cerrar el juego para cada A/B**; las medidas
+salen de una partida normal. **No se tocó `crates/larp-shader/src`: nadie
+retraduce. Con todo apagado (por defecto) la capa envía lo mismo que
+antes.**
+
+### Las cinco preguntas
+
+**1. Qué altera `LARP_CARD_TIMES` (y `LARP_HOST_PASSES`).**
+
+- `LARP_CARD_TIMES` **no cambia colas ni añade esperas de CPU**. La frase
+  «in a timing run, where every submission runs on the graphics queue and
+  is waited for» de la línea de envíos habla de `LARP_GPU_TIMING`
+  (`host.rs:4017`, `4116`), otra variable; la línea ahora la nombra.
+- Lo que sí añade a cada lista del host (`cardzones.rs`):
+  - un `EndQuery(TIMESTAMP)` en cada marca (`marked`, `cardzones.rs:306`):
+    con las sumas, una por cada cambio de pipeline entre draws
+    (`draw.rs:3000`, `draws_by_pipeline`) y por cada cambio de programa de
+    cómputo, más el inicio de la lista y su cierre (`close_on`, `:336`).
+    Con los números medidos: 3.534 + 1.972 tramos de draws y dispatches =
+    5.506 marcas, más inicios y cierres de 218 listas y los de las listas
+    de la capa. **Las 6.206 llamadas «BeginQuery / EndQuery» son, casi
+    todas, estas**: al título le quedan como mucho unas 700 (la línea
+    nueva lo dice exacto, por tipo);
+  - un `ResolveQueryData` por lista al cerrar, y dos en uno de cada ocho
+    cierres (`PROBE_EVERY`): son la mayoría de las 258 medidas.
+- Qué hace vkd3d-proton (`16ff748`, `command.c`) con ellas: un timestamp
+  cuyo índice la lista no usó **no acaba ni suspende el pase**
+  (`d3d12_command_list_EndQuery`, 17786-17797, con
+  `d3d12_command_list_reset_query`, 7075-7086); es `vkCmdWriteTimestamp2`
+  con `ALL_COMMANDS` dentro del pase. El `ResolveQueryData` de timestamps
+  sí lo suspende y es `vkCmdCopyQueryPoolResults` con
+  `VK_QUERY_RESULT_WAIT_BIT` (17911-17921).
+- Qué hace RADV (Mesa `b3068ad7`) con cada una:
+  - el timestamp es un suceso de fin de tubería (`radv_query.c:2671-2674`)
+    precedido de `radv_emit_cache_flush` (2710), y deja
+    `pending_timestamp_flush_bits = SYNC_BOTTOM_OF_PIPE` (2719-2725): la
+    siguiente barrera con etapa de origen lo suma
+    (`radv_cmd_buffer.c:8000-8002`), y con él la barrera deja de ser un
+    `CS_PARTIAL_FLUSH`/`PS_PARTIAL_FLUSH` y pasa a esperar a todo
+    (`ac_barrier.c:22-29`, `124-146`: «TS events wait for everything»);
+  - la copia de resultados con `WAIT` añade la misma espera
+    (`radv_query.c:1701-1702`) y es **un dispatch de cómputo propio del
+    driver** (`radv_query_shader`, 1661-1716, `radv_unaligned_dispatch`),
+    con su guardar y reponer estado: unas 250 por frame.
+- Cuánto de los 31 ms es artefacto: **no se puede decir leyendo código**.
+  Lo medido es solo la lectura de vuelta (0,52 ms de hueco por frame,
+  fase 13). El resto (cada barrera convertida en espera total, ~6.000
+  sucesos de fin de tubería) se mide ahora dentro de una partida:
+  `LARP_CARD_TIMES_PAUSE` en el ciclo (abajo).
+- `LARP_HOST_PASSES` no añade ninguna llamada a ninguna lista: cuenta en
+  la tabla de métodos (un cerrojo por llamada en los hilos que graban).
+  Desde esta fase funciona **sin** `LARP_CARD_TIMES`: es el recuento
+  ligero.
+
+**2. Las queries y los «3.461 pases reanudados».** **Son nuestras, y los
+pases reanudados eran un error del contador, no de la tarjeta.**
+`passes.rs` contaba todo `BeginQuery`/`EndQuery` como suspensión; vkd3d-proton
+no suspende por:
+- timestamps (arriba);
+- oclusión: el heap de oclusión es de los «inline»
+  (`vkd3d_private.h:1942-1946`): `BeginQuery` solo apunta la query
+  (`d3d12_command_list_enable_query`, `command.c:5066-5090`; acaba el pase
+  solo si hay una resolución pendiente de ese índice, 17717-17722) y
+  `EndQuery` la cierra dentro del pase (`d3d12_command_list_disable_query`,
+  5092-5118). La capa traduce la oclusión del título a queries de oclusión
+  del host por segmentos (`query.rs:1-11`, `:290`, `:326`), en un heap de
+  ese tipo (`:384`): no parte pases.
+
+Solo las estadísticas de pipeline (heap no «inline», tipo con ámbito)
+acaban y reabren el pase (17728-17747, 17773-17784); la capa no las ejecuta
+(`list.rs:1902-1905`). Lo que de verdad suspende pases en el recuento
+medido son las copias (`CopyBufferRegion` 172, `CopyTextureRegion` 135
+llamadas por frame, no todas con pase abierto) y las 71 construcciones de
+estructuras. **No hay nada que arreglar en las queries del título**; el
+contador queda corregido y dice las llamadas por tipo.
+
+**3. Los 3.413 dispatches.** Los del título pasan uno a uno
+(`draw.rs:3996-4004`; indirectos `draw.rs:6712-6724`); la capa no los
+parte salvo los que piden más de 65.535 grupos (`indirect::PART`). Los
+propios de la capa: comparación y hash de copias en tarjeta por piezas de
+64 KiB (`host.rs:8191`, `8326`, `8358`: `Dispatch(piezas, 1, 1)`),
+geometría de trazado de rayos (`rt.rs:2331`, `2984`, `3002`, `3072`,
+`3607`), el clamp de registros partidos (`indirect.rs:739`), el desmosaico
+(`carddetile.rs:294`) y los de postproceso (`sharpen.rs`, `mvfg.rs`,
+FSR). Todos los de la capa son `N x 1 x 1` salvo desmosaico y postproceso:
+**parte de los 735 de 1x1x1 y de los 2/3/4/5/8x1x1 puede ser de la capa**
+(comparaciones de una o pocas piezas); el recuento medido no los separa de
+los del título y esta fase no pudo medirlo (el juego no se relanza a
+petición). La clase «dispatches» de `LARP_CARD_TIMES` (15,4 ms, 870
+programas) es solo del título: lo de la capa va en «listas de la capa»
+(3,06 ms). Unir dispatches del título no es posible sin cambiar lo que
+calculan (cada uno lleva sus constantes y sus vistas). Y **un dispatch no
+lleva vaciado por sí mismo**: RADV acumula los bits de las barreras y los
+emite antes del siguiente draw o dispatch (`radv_cmd_buffer.c:16993`,
+`14845`), así que entre dos dispatches sin barrera del título en medio no
+hay espera. Los puntos de espera por frame son como mucho las llamadas
+`Barrier` (846 grupos del título) más las nuestras, no 3.413.
+
+**4. Las 1.741 entradas globales o de buffer.**
+- De dónde salen: cada entrada de buffer de un grupo del título es una
+  barrera global con sus cuatro valores (`barriers.rs:6-16`, `read`), las
+  entradas de textura de profundidad con gemela añaden otra
+  (`Read::texture`), y las propias son las esperas de copia y de clamp
+  (`Wait::global`) y el 0x420 (`sync_wait`). Solo 71 llevan acceso COMMON.
+- Cómo llegan: vkd3d-proton traduce etapa y acceso
+  (`command.c:22430-22600`), añade etapas a los accesos
+  (`vk_sanitize_stage_flags_for_access`) y **une todas las entradas de una
+  llamada en una sola barrera de memoria** (`22787-22789`,
+  `d3d12_command_list_barrier_batch_add_global_transition`).
+- Qué hace RADV GFX12 con cada combinación, para una barrera sin imagen
+  (`radv_cmd_buffer.c:7975-8025`, `8062-8136`; `ac_barrier.c`):
+
+  | Antes de la barrera | Lo que emite |
+  |---|---|
+  | etapa de cómputo, acceso UNORDERED_ACCESS | `CS_PARTIAL_FLUSH` + vaciar e invalidar L2 |
+  | etapas de sombreado gráfico, UNORDERED_ACCESS | `PS_PARTIAL_FLUSH` (y VS) + L2 |
+  | COPY (`COPY_DEST`) | suceso de fin de tubería que vacía CB y DB y espera a todo, + L2 |
+  | COMMON (cualquier acceso) | lo mismo: `MEMORY_WRITE` son todas las escrituras |
+  | solo lecturas (SHADER_RESOURCE, COPY_SOURCE...) | ningún vaciado de caché, **pero sí la espera de etapa** (`radv_stage_flush`): `CS`/`PS`/`VS_PARTIAL_FLUSH` según SyncBefore; con COPY, las dos |
+  | cualquiera, tras un timestamp de `LARP_CARD_TIMES` | además espera a todo (pregunta 1) |
+
+- Qué es redundante: repetidas seguidas, **nada que ganar** (RADV ya las
+  funde, y vkd3d-proton dentro de una llamada). Las entradas entre dos
+  lecturas sí: no ordenan ningún dato y aun así esperan a la etapa
+  nombrada. Es lo que entra con interruptor (abajo). Cuántas son por frame
+  no se sabe: la línea del ciclo lo dice.
+- Lo que **no** es seguro y no se hizo: quitar la espera de una entrada
+  lectura→escritura (la escritura posterior no debe adelantar a la
+  lectura anterior); estrechar el acceso de las que el título declara con
+  escritura; seguir «escrito desde la última barrera» por recurso (un
+  buffer del título no tiene un recurso del host que lo represente,
+  `barriers.rs:10-15`, y los shaders eligen vistas del heap por índice,
+  que la capa no ve).
+
+**5. Las 1.901 transiciones de layout.** Las pide el título casi todas:
+la capa no cambia el layout de una textura del título para un uso que
+refleja una orden suya (`barriers.rs:28-31`). Lo que añade la capa: las
+copias gemela↔profundidad en las entradas que entran o salen de
+UNORDERED_ACCESS (`Read::twins`), los corchetes de sus propias listas en
+el envío (`bracket`), las transiciones de FSR (`fsr.rs:414`, `460`) y sus
+`ResourceBarrier` (111 por frame, 46 de UAV). En RADV GFX12 una transición
+no descomprime nada (fase 16) y una imagen es coherente con L2
+(`radv_image.c:928-929`): lo que cuesta es la espera de su etapa y acceso
+de origen, como en la tabla. Si hay idas y vueltas evitables no se podía
+saber con el recuento anterior: la línea nueva cuenta las entradas de
+textura del título, las de la capa y las que devuelven una textura al
+layout del que otra entrada de la misma lista la sacó sin nada grabado
+entre las dos.
+
+### Qué entra
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| **Ciclo A/B dentro de una partida** (`abcycle.rs`). La partida se corta en tramos de N segundos: uno de cada dos va como dicen las variables y, entre ellos, uno con un interruptor al revés, por turno. Se descartan los 30 primeros frames de cada tramo. Una línea por tramo (`A/B cycle (LARP_AB_CYCLE), stretch N`): qué estaba activo, frames, mediana y percentil 95 entre presents, y por frame draws, dispatches, entradas de buffer del título que ordenan algo, las que están entre dos lecturas (de cada clase), las pasadas al host, llamadas de barrera con algo que pasar y grabadas; con `LARP_HOST_PASSES`, pases abiertos y reanudados. Tras cada vuelta, una línea por interruptor (`A/B cycle so far`): diferencia media de su tramo contra los dos tramos base de antes y después, en ms y en %, pares usados y pares descartados por escena distinta (draws a más de un 15 %). No hay «fin de sesión» fiable en la capa: las últimas líneas `so far` del log son el resultado, como `times between presents over the run` | `LARP_AB_CYCLE=<segundos>` (**apagado**; mínimo 5) | `tools/check-windows.sh` con y sin diagnósticos, clippy sin avisos; pruebas `abcycle::tests` (turnos, emparejado, lectura de la variable): ver «Pruebas» | Todo: es el instrumento |
+| **Entradas de buffer del título entre dos lecturas, no pasadas** (`barriers.rs`, `Global::between_reads`, `Read::trim`): acceso antes y después solo de lectura, sin COMMON ni NO_ACCESS, y que no ordene execute-indirect (vkd3d-proton solo lee los argumentos en el orden de la lista a partir de una barrera así, `d3d12_barrier_invalidates_indirect_arguments`, `command.c:22766-22772`: esas se quedan). Una llamada que se queda sin entradas no se graba y no acaba pase. Las esperas propias y el 0x420 no se tocan. Dos interruptores, leídos al grabar cada llamada (un atómico): las que nombran un trabajo concreto antes, y las que nombran todo (SyncBefore ALL) | `LARP_BARRIER_SKIP_READS`, `LARP_BARRIER_SKIP_READS_ALL` (**apagados**) | prueba `barriers::tests` (qué se salta y qué no, incluidas las esperas de la capa): ver «Pruebas». **Nunca ejecutado con el título** | El ciclo: cuántas hay por frame y qué mueve quitarlas |
+| **`LARP_CARD_TIMES` pausable**: con el interruptor encendido las listas no toman timestamps ni los leen | `LARP_CARD_TIMES_PAUSE` (**apagado**; el ciclo lo alterna solo si hay `LARP_CARD_TIMES`) | compila | Cuánto frena medir (pregunta 1). Con el ciclo, las sumas de `LARP_CARD_TIMES` salen bajas: reparten lo medido entre todos los frames |
+| **Recuento ligero**: `LARP_HOST_PASSES` sin `LARP_CARD_TIMES`; sus líneas siguen a la línea de frames | `LARP_HOST_PASSES=1` | compila | — |
+| **El contador de pases, corregido**: un timestamp o una query de oclusión no suspende; línea nueva con las llamadas de query por tipo, las entradas de textura del título y de la capa, y las idas y vueltas | `LARP_HOST_PASSES` | compila; reglas citadas arriba | «begun again after a suspension» real |
+
+### Lo que el usuario hace (una vez)
+
+En `~/.config/larp/linux.env`, y jugar una partida normal:
+
+```
+LARP_AB_CYCLE="20"
+LARP_HOST_PASSES="1"
+```
+
+Sin `LARP_CARD_TIMES` la partida no lleva timestamps: es la medida
+limpia de los dos interruptores de barreras. Con dos interruptores una
+vuelta son 80 s; diez minutos de juego dan 7 pares por interruptor. Para
+medir además el coste de `LARP_CARD_TIMES`, otra partida con
+`LARP_CARD_TIMES="1"` añadida (el ciclo incluye entonces
+`LARP_CARD_TIMES_PAUSE`). Mirar al final del log:
+
+```
+grep 'A/B cycle so far' larp.log | tail -3
+```
+
+y en cualquier línea `stretch`: `between two reads naming the work before
+them` y `naming all work`. Si las dos son ~0, el título no hace barreras
+entre lecturas y los interruptores no pueden mover nada.
+
+Ganancia esperada, sin adornos: **desconocida, y puede ser cero.** Solo
+quita esperas de etapa de barreras que no ordenan datos; si son decenas
+por frame no se verá. No se promete ningún fps.
+
+### Capturar un frame y reproducirlo sin el juego: evaluado, no hecho
+
+- Lo que hay en upstream: el volcado de operaciones (`capture.rs`, texto,
+  solo diagnósticos) y el grabador de pases (`passrec.rs`: texturas y
+  constantes de programas elegidos). Ninguno guarda lo necesario para
+  volver a ejecutar un frame.
+- Lo que haría falta en la capa: interceptar todas las llamadas de las
+  listas del host (la tabla de métodos, como `passes.rs`) y serializarlas
+  con sus argumentos; y además el estado del que dependen: cada recurso
+  del host (descripción, heap, contenido de los buffers y texturas que el
+  frame lee: gigabytes), los heaps de descriptores, firmas raíz,
+  pipelines con su DXIL, estructuras de aceleración, y los envíos con sus
+  vallas entre las tres colas. Y un reproductor que lo recree. Semanas, y
+  solo mediría interruptores que actúan por debajo de la captura; los de
+  esta fase actúan al grabar, por encima.
+- Lo que existe fuera y habría que probar antes de escribir nada
+  (**no comprobado en esta fase**, no hay red hacia sus repositorios ni
+  se puede ejecutar el juego): una captura a nivel Vulkan del proceso bajo
+  Proton (GFXReconstruct de LunarG, o RenderDoc) reproducida en bucle
+  mediría el coste en tarjeta de un frame fijo con cada opción de RADV
+  (`RADV_DEBUG`, HiZ), pero no los interruptores de la capa: para esos
+  haría falta una captura por estado, es decir, otra partida. El ciclo A/B
+  responde lo mismo con una sola.
+
+### Pruebas
+
+`tools/check-windows.sh` (workspace y pruebas), `tools/check-windows.sh
+check -p larp-gpu --features diagnostics --tests` y `clippy -p larp-gpu`:
+sin avisos nuevos. `cargo test -p larp-shader -p larp-formats -p
+larp-core`: pasa.
+
+### No se hizo, y por qué
+
+- **Encender nada por defecto**: ningún interruptor se ha ejecutado con el
+  título.
+- **Separar los dispatches de la capa de los del título en el recuento**:
+  pide marcar cada sitio; el ciclo ya da dispatches por frame y la clase
+  «listas de la capa» su tiempo.
+- **Quitar el COPY que la capa añade al salir de un layout de lectura**
+  (`barriers.rs`, `side`): en RADV hace que la espera sea de PS y CS a la
+  vez, pero ordena las copias propias de la capa (generación de frames,
+  vistas con otro formato) que no llevan barrera; no es demostrablemente
+  seguro.
+- **Pasar a vkd3d-proton los pares de acceso que D3D12 rechaza** en vez
+  de COMMON (`Read::host_access`): son parte de 71 entradas por frame, y
+  en Windows la lista no cierra.
+- **Conmutar en caliente `LARP_HEAP_FEED_DIRECT` / `LARP_UPLOADS_DIRECT`**:
+  deciden dónde se crean recursos; no son conmutables.
+- **Leer Mesa 26.3.1**: se leyó `main` (`b3068ad7`), como en la fase 16.

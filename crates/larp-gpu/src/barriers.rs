@@ -105,6 +105,11 @@ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+/// The accesses that write nothing: VERTEX_BUFFER, CONSTANT_BUFFER,
+/// INDEX_BUFFER, DEPTH_STENCIL_READ, SHADER_RESOURCE, INDIRECT_ARGUMENT,
+/// COPY_SOURCE, RESOLVE_SOURCE, RAYTRACING_ACCELERATION_STRUCTURE_READ,
+/// SHADING_RATE_SOURCE.
+const ACCESS_READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -446,6 +451,21 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// Whether it stands between two reads and orders no execute-indirect
+    /// after it, and then whether it names all work before it (SyncBefore
+    /// ALL). Neither side writes, so no read after it can see other bytes
+    /// with it than without; the reads before it are not ordered against
+    /// writes after it by this entry but by the one that takes the buffer
+    /// to its written access. One that orders execute-indirect is no such
+    /// entry: vkd3d-proton reads the arguments of the executions behind it
+    /// in the list's own order only from such a barrier on (`command.c`,
+    /// `d3d12_barrier_invalidates_indirect_arguments`).
+    fn between_reads(&self) -> Option<bool> {
+        let read = |access: u32| access != ACCESS_COMMON && access & !ACCESS_READS == 0;
+        (read(self.access[0]) && read(self.access[1]) && !self.orders_indirect())
+            .then_some(self.sync[0] & SYNC_ALL != 0)
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -719,6 +739,28 @@ impl Read {
             }
             self.widened += u32::from(*g != before);
         }
+    }
+
+    /// The kept entries between two reads ([`Global::between_reads`]) are
+    /// counted, and with their switch on not passed
+    /// (`LARP_BARRIER_SKIP_READS`, `LARP_BARRIER_SKIP_READS_ALL`: read as
+    /// each call is recorded, `crate::abcycle`).
+    fn trim(&mut self) {
+        use crate::abcycle::{BARRIER_READS, BARRIER_READS_ALL, ENTRIES, PASSED, READS, READS_ALL, count, on};
+        let asked = self.kept.len();
+        let mut reads = [0u64; 2];
+        let skip = [on(BARRIER_READS), on(BARRIER_READS_ALL)];
+        self.kept.retain(|g| match g.between_reads() {
+            Some(all) => {
+                reads[usize::from(all)] += 1;
+                !skip[usize::from(all)]
+            }
+            None => true,
+        });
+        count(ENTRIES, asked as u64);
+        count(READS, reads[0]);
+        count(READS_ALL, reads[1]);
+        count(PASSED, self.kept.len() as u64);
     }
 
     /// The kept entries whose access pair D3D12 refuses in a global barrier
@@ -1022,6 +1064,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
+        let asked = !(read.kept.is_empty() && read.textures.is_empty());
+        read.trim();
         read.host_access();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1046,7 +1090,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        crate::abcycle::count(crate::abcycle::CALLS, u64::from(asked));
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            crate::abcycle::count(crate::abcycle::RECORDED, 1);
             crate::passes::by(crate::passes::TITLE);
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
@@ -1599,5 +1645,41 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_barrier_between_two_reads_that_orders_no_indirect_execution_may_be_skipped() {
+        let g = |sync: [u32; 2], access: [u32; 2]| Global { sync, access };
+        // Read to read: by the work it names before it.
+        let reads = g([SYNC_COPY, SYNC_ALL_SHADING], [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(reads.between_reads(), Some(false));
+        assert_eq!(g([SYNC_ALL, SYNC_COPY], [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE]).between_reads(), Some(true));
+        // A write on either side, any access, no access: kept.
+        for access in [
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+            [ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_WRITE],
+            [ACCESS_COMMON, ACCESS_COMMON],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
+            [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+            [ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS],
+        ] {
+            assert_eq!(g([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access).between_reads(), None, "{access:#x?}");
+        }
+        // The fetch of indirect arguments behind it: kept.
+        let fetch = [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT];
+        assert_eq!(g([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], fetch).between_reads(), None);
+        assert_eq!(g([SYNC_COMPUTE_SHADING, SYNC_ALL], fetch).between_reads(), None);
+        // The layer's own waits and the title's wait for earlier work: kept.
+        assert_eq!(FULL.between_reads(), None);
+        for wait in [Wait::ClampAfter, Wait::CopyBefore, Wait::CopyBetween, Wait::CopyAfter] {
+            assert_eq!(wait.global().between_reads(), None);
+        }
     }
 }

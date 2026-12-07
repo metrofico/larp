@@ -13287,6 +13287,9 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        if let Some(us) = us {
+            crate::abcycle::frame(us);
+        }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -13601,6 +13604,11 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            // (With diagnostics, or with `LARP_CARD_TIMES`, their reports say them.)
+            #[cfg(not(feature = "diagnostics"))]
+            if !crate::cardzones::times() {
+                crate::passes::report(line_frames);
+            }
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

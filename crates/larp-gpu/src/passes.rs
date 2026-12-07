@@ -1,5 +1,5 @@
 //! What ends the host's render passes, counted (diagnostics, and any
-//! build with `LARP_HOST_PASSES` set beside `LARP_CARD_TIMES`: [`on`]).
+//! build with `LARP_HOST_PASSES` set: [`on`]).
 //!
 //! vkd3d-proton records a list's draws into a Vulkan render pass that it
 //! opens at the first draw and ends when a later call needs it ended: a
@@ -21,8 +21,18 @@
 //!   target, a clear of an unordered access view, `Close`;
 //! - suspended (ended and begun again with no change of the attachments'
 //!   layouts): `CopyBufferRegion`, `CopyTextureRegion`, `BeginQuery` /
-//!   `EndQuery` (for some query kinds), `ResolveQueryData`,
+//!   `EndQuery` of pipeline statistics, `ResolveQueryData`,
 //!   `WriteBufferImmediate`, an acceleration structure build.
+//!
+//! A query does not suspend a pass by itself (`d3d12_command_list_BeginQuery`,
+//! `_EndQuery`): an occlusion query's heap is one vkd3d-proton keeps
+//! queries of its own for (`d3d12_query_heap_type_is_inline`), begun and
+//! ended inside the pass, and a timestamp is written inside it where the
+//! list has not used its index yet, the reset moved to the list's start
+//! (`d3d12_command_list_reset_query`). The layer's own timestamps
+//! (`crate::cardzones`) use each index once a list. Only the other scoped
+//! kinds, on a heap of the host's (pipeline statistics), end the pass and
+//! begin it again. The query calls are counted by kind.
 //!
 //! Not modelled: a pipeline whose depth layout differs from the open
 //! pass's ends it too (`d3d12_command_list_update_graphics_pipeline`);
@@ -30,7 +40,7 @@
 //! views behind them; a clear through another descriptor of a bound
 //! image.
 //!
-//! With the two variables the lines follow the card's times
+//! With the variable the lines follow the frame line, or the card's times
 //! (`crate::cardzones::report`) at the release build's level, with the
 //! calls in all of each kind that suspends a pass, the target clears, and
 //! the entries of the `Barrier` calls: what stands between the marks of
@@ -49,22 +59,24 @@ use windows::core::{BOOL, HRESULT, Interface};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 /// Whether the host lists' calls are counted in this run: in a
-/// diagnostics build, and in any build with `LARP_HOST_PASSES` set (not 0)
-/// beside `LARP_CARD_TIMES`, whose report says the counts.
+/// diagnostics build, and in any build with `LARP_HOST_PASSES` set (not
+/// 0). It adds no call to a host list and changes none: with it alone the
+/// card is given what it is given without it.
 pub(crate) fn on() -> bool {
-    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(feature = "diagnostics")
-        || (crate::cardzones::times()
-            && *ASKED.get_or_init(|| {
-                std::env::var("LARP_HOST_PASSES").is_ok_and(|value| !value.is_empty() && value != "0")
-            }))
+    cfg!(feature = "diagnostics") || asked()
 }
 
-/// A report line: at the release build's level where the card's times
-/// are said.
+/// Whether `LARP_HOST_PASSES` is set.
+fn asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_HOST_PASSES").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
+/// A report line: at the release build's level where the counts were
+/// asked for.
 macro_rules! say {
     ($($text:tt)*) => {
-        if crate::cardzones::times() {
+        if asked() {
             tracing::info!($($text)*)
         } else {
             tracing::debug!($($text)*)
@@ -125,7 +137,7 @@ const SUSPENSIONS: usize = 6;
 const SUSPENSION: [&str; SUSPENSIONS] = [
     "CopyBufferRegion",
     "CopyTextureRegion",
-    "BeginQuery / EndQuery",
+    "BeginQuery / EndQuery of pipeline statistics",
     "ResolveQueryData",
     "WriteBufferImmediate",
     "acceleration structure builds",
@@ -152,6 +164,16 @@ static ENTRIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static RESUMED: AtomicU64 = AtomicU64::new(0);
+/// Passes opened and begun again since the start (`crate::abcycle`).
+static EVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `BeginQuery` and `EndQuery` calls by kind: timestamps, occlusion (and
+/// binary occlusion), others.
+static QUERIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Texture entries of the `Barrier` calls of the title's groups and of
+/// every other call, and the entries that take a texture back to the
+/// layout an entry of the same list took it from with nothing recorded
+/// between the two ([`Pass::moved`]).
+static TEXTURES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SAME_TARGETS: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN_SIGNATURES: AtomicU64 = AtomicU64::new(0);
 static NOOP_BARRIERS: AtomicU64 = AtomicU64::new(0);
@@ -179,6 +201,16 @@ struct Pass {
     /// The bound targets' descriptor handles: the colour targets, then the
     /// depth target in the last place (0: none).
     targets: [usize; 9],
+    /// The last texture entries with two layouts since anything but a
+    /// barrier was recorded: the texture, its first subresource, the
+    /// layouts before and after.
+    moved: [(usize, u32, i32, i32); 8],
+    moves: u8,
+}
+
+/// Passes opened and begun again since the start.
+pub(crate) fn totals() -> [u64; 2] {
+    [EVER[0].load(Relaxed), EVER[1].load(Relaxed)]
 }
 
 /// The lists' passes, by the list's address (a list is recorded by one
@@ -203,9 +235,12 @@ fn draw(list: *mut c_void) {
             pass.open = true;
             pass.draws = 0;
             OPENED.fetch_add(1, Relaxed);
+            EVER[0].fetch_add(1, Relaxed);
         } else if pass.suspended {
             RESUMED.fetch_add(1, Relaxed);
+            EVER[1].fetch_add(1, Relaxed);
         }
+        pass.moves = 0;
         pass.suspended = false;
         pass.draws += 1;
     });
@@ -236,6 +271,9 @@ fn end(list: *mut c_void, cause: usize) {
             CLOSE => {}
             _ => pass.said[2] += 1,
         }
+        if !matches!(cause, TITLE | SYNC | BARRIER_OTHER | WAIT_CLAMP_AFTER..=WAIT_DUMP) {
+            pass.moves = 0;
+        }
         end_of(pass, cause);
     });
 }
@@ -244,11 +282,26 @@ fn suspend(list: *mut c_void, kind: usize) {
     SUSPENDING[kind].fetch_add(1, Relaxed);
     with(list, |pass| {
         pass.said[2] += 1;
+        pass.moves = 0;
         if pass.open && !pass.suspended {
             pass.suspended = true;
             SUSPENDED[kind].fetch_add(1, Relaxed);
         }
     });
+}
+
+/// A `BeginQuery` or `EndQuery` of kind `kind` on `list`.
+fn query(list: *mut c_void, kind: D3D12_QUERY_TYPE) {
+    let which = match kind {
+        D3D12_QUERY_TYPE_TIMESTAMP => 0,
+        D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION => 1,
+        _ => 2,
+    };
+    QUERIES[which].fetch_add(1, Relaxed);
+    // (Stream output statistics are kept as occlusion is.)
+    if matches!(kind, D3D12_QUERY_TYPE_PIPELINE_STATISTICS | D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
+        suspend(list, QUERY);
+    }
 }
 
 thread_local! {
@@ -414,9 +467,9 @@ counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), or
     if unsafe { no_op(count, groups) } {
         NOOP_BARRIERS.fetch_add(1, Relaxed);
     } else {
-        // SAFETY: as above.
-        unsafe { entries(count, groups) };
         end(this, cause);
+        // SAFETY: as above.
+        with(this, |pass| unsafe { entries(count, groups, cause == TITLE, pass) });
     }
 });
 counted!(
@@ -474,10 +527,10 @@ counted!(
     { end(this, CLEAR_UAV) }
 );
 counted!(begin_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, index: u32) -> (), l0().BeginQuery, {
-    suspend(this, QUERY)
+    query(this, kind)
 });
 counted!(end_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, index: u32) -> (), l0().EndQuery, {
-    suspend(this, QUERY)
+    query(this, kind)
 });
 counted!(
     resolve_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, first: u32, count: u32, to: *mut c_void, at: u64) -> (),
@@ -500,6 +553,7 @@ counted!(
 fn clear(list: *mut c_void, view: usize) {
     with(list, |pass| {
         pass.said[2] += 1;
+        pass.moves = 0;
         if pass.targets.contains(&view) {
             end_of(pass, CLEAR_BOUND);
         }
@@ -584,11 +638,13 @@ unsafe fn no_op(count: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
     true
 }
 
-/// Adds the entries of a `Barrier` call's groups to [`ENTRIES`].
+/// Adds the entries of a `Barrier` call's groups to [`ENTRIES`] and, its
+/// texture entries, to [`TEXTURES`]: `title`, the call is of the title's
+/// groups; `pass`, its list's.
 ///
 /// # Safety
 /// `groups` is `count` barrier groups with their entries.
-unsafe fn entries(count: u32, groups: *const D3D12_BARRIER_GROUP) {
+unsafe fn entries(count: u32, groups: *const D3D12_BARRIER_GROUP, title: bool, pass: &mut Pass) {
     // SAFETY: by the contract.
     for group in unsafe { std::slice::from_raw_parts(groups, count as usize) } {
         let n = group.NumBarriers as usize;
@@ -617,12 +673,32 @@ unsafe fn entries(count: u32, groups: *const D3D12_BARRIER_GROUP) {
         if n == 0 {
             continue;
         }
+        TEXTURES[usize::from(!title)].fetch_add(n as u64, Relaxed);
+        let mut moved = 0;
         // SAFETY: a texture group's entries.
-        let moved = unsafe { std::slice::from_raw_parts(group.Anonymous.pTextureBarriers, n) }
-            .iter()
-            .filter(|b| b.LayoutBefore != b.LayoutAfter)
-            .count();
-        ENTRIES[2].fetch_add(moved as u64, Relaxed);
+        for b in unsafe { std::slice::from_raw_parts(group.Anonymous.pTextureBarriers, n) } {
+            if b.LayoutBefore == b.LayoutAfter {
+                continue;
+            }
+            moved += 1;
+            let entry = (
+                b.pResource.as_ref().map_or(0, |r| r.as_raw() as usize),
+                b.Subresources.IndexOrFirstMipLevel,
+                b.LayoutBefore.0,
+                b.LayoutAfter.0,
+            );
+            let back = (entry.0, entry.1, entry.3, entry.2);
+            if pass.moved[..usize::from(pass.moves)].contains(&back) {
+                TEXTURES[2].fetch_add(1, Relaxed);
+            }
+            if usize::from(pass.moves) == pass.moved.len() {
+                pass.moved.rotate_left(1);
+                pass.moves -= 1;
+            }
+            pass.moved[usize::from(pass.moves)] = entry;
+            pass.moves += 1;
+        }
+        ENTRIES[2].fetch_add(moved, Relaxed);
     }
 }
 
@@ -751,6 +827,17 @@ pub(crate) fn report(frames: f64) {
         "  passes suspended a frame, by the call (of that many such calls, the others made with no pass open or \
          with one suspended already){suspended}"
     );
+    let queries: Vec<f64> = QUERIES.iter().map(take).collect();
+    let textures: Vec<f64> = TEXTURES.iter().map(take).collect();
+    say!(
+        "  BeginQuery and EndQuery calls a frame, none of which suspends a pass by itself: {:.0} timestamps (the          layer's own, with LARP_CARD_TIMES or a profiler), {:.0} of occlusion, {:.0} others; texture entries of the          Barrier calls a frame: {:.0} in the title's groups, {:.0} in the layer's own calls; {:.0} of them take a          texture back to the layout an entry before took it from in the same list with only barriers between",
+        queries[0],
+        queries[1],
+        queries[2],
+        textures[0],
+        textures[1],
+        textures[2],
+    );
     let (colour, depth) = (take(&CLEARS[0]), take(&CLEARS[1]));
     let entries: Vec<f64> = ENTRIES.iter().map(take).collect();
     say!(
@@ -812,8 +899,8 @@ pub(crate) fn report(frames: f64) {
     if !text.is_empty() {
         say!(
             "  the title's submissions a frame, by its queue (the graphics queue's run on the host's graphics queue, \
-             the compute queues' on its compute queue, but in a timing run, where every submission runs on the \
-             graphics queue and is waited for; a host list is a title list or its part between two waits; \
+             the compute queues' on its compute queue, but in a run with LARP_GPU_TIMING, where every submission \
+             runs on the graphics queue and is waited for; a host list is a title list or its part between two waits; \
              dispatches are compute and rays, direct and indirect){text}"
         );
     }
