@@ -2260,3 +2260,226 @@ GitHub: desde `a9bb2a0` (6 dic, 23:32 UTC) no hay ninguna ejecución:
 Actions está desactivado en el repositorio y **no se usa** (decisión del
 usuario: compilar en cada PC por su sesión remota es más rápido). Lo que
 compila y prueba el código de Windows son los dos PCs.
+
+## Fase 11: el parón de 20 s que acabó en cierre, y el coste por draw de la capa
+
+Encargo del usuario: «sí, hay que arreglar eso, luego seguir con la
+optimización máxima». Dos partes, en ese orden. **No se tocó
+`crates/larp-shader/src`: nadie retraduce por esta fase.** Nada de lo que
+se graba, se envía o se presenta cambia.
+
+### Parte A: el parón (PC de Linux, 7 dic, 01:55 UTC)
+
+Build `22f7921`, RX 9060 XT, 2560x1440 con FSR, generación de frames de
+FSR 2x encendida 23 minutos antes en el menú F10, 32 minutos de juego.
+El log guardado es `~/.local/share/larp/play-crash-20261207-0155.log`
+(con `crashes-`, `title-crashcontext-` y `title-minidump-` de la misma
+hora).
+
+**Lo que se sabe (leído del log y del código):**
+
+- El último frame empezó hacia las 01:55:22,9. A las 01:55:53 un hilo del
+  propio título escribió en la dirección 0 desde `+0x2215c35`: es el
+  vigilante de 30 s del título (`docs/troubleshooting-and-crashes.md` lo
+  lista con esa dirección; `crates/larp-loader/src/hooks.rs` describe el
+  latido que mira una vez por segundo y que mata tras 30 miradas sin
+  cambio). **El cierre es la consecuencia; el defecto son los 30 s sin
+  frame.**
+- Durante el parón ningún hilo de la capa anotó una espera, el hilo que
+  envía estaba entre envíos, ninguna cola retenía nada, los cerrojos de
+  guardas y diario estaban libres. Un hilo de almacenamiento (`dstorage
+  2`) tomó el cerrojo de las guardas 5,7 s **después** de empezar el parón
+  (seguía leyendo para el título) y luego nada en 14,3 s.
+- El `crash.log` del título dice dónde estaba el juego: acababa de
+  empezar una escena (`Current AnimScene` unos 3-5 s antes del último
+  frame; `Current SRL Name: int_chase_INT_CHASE_EXT_RS1`, `SRL State:
+  Prestream`; la cámara a 2,6 km del jugador; `Streaming Requests: 38`).
+  Los draws por frame bajaron de 7.234 a 3.364 en los últimos 5 s y la
+  memoria de la tarjeta subió de 12.290 a 12.796 MB en 45 s (presupuesto
+  15.448: no se pasó).
+- No hubo reinicio de la tarjeta, ni falta de memoria, ni volcado del
+  sistema. Ninguna línea `WARN`/`ERROR` en los 8 minutos anteriores. Los
+  cuatro tirones anteriores de la sesión fueron del arranque y del cambio
+  de ajustes de las 01:32.
+- La generación de frames llevaba 23 minutos encendida con 2 `Present` por
+  frame de 0,0 a 1,2 ms; en el parón no hay ninguna línea suya.
+
+**Lo que se sospecha, y por qué:** que el bucle del título se quedó
+esperando a que terminara de cargarse la escena a la que saltaba la cámara
+(el estado `Prestream`, las 38 peticiones pendientes, las lecturas de
+almacenamiento que siguen 5,7 s y luego callan) y esa espera duró más de
+30 s o no iba a terminar. Si lo que no llegó fue una lectura de
+almacenamiento (el título sondea sus entradas de estado con `Sleep(1)` y
+nunca espera dentro de una llamada nuestra: `dstorage.rs`, `is_complete`),
+algo de la tarjeta, o un bloqueo entre hilos del título, **no se sabe**: el
+log no tenía con qué decirlo. Las pilas de todos los hilos salían en el
+segundo aviso de parón, a los 60 s, y el título se mata a los 30;
+`LARP_STACKS_AT_KILL` estaba apagado.
+
+**La generación de frames** no está implicada por ninguna línea, ni
+descartada: el present del título comparte un cerrojo con el hilo que
+reparte los frames generados (`dlssfg.rs`, `PRESENTING`) y esa espera no
+tenía nota. Las sesiones anteriores del mismo día, sin generación, no
+tuvieron parón; es una sola ocurrencia. Como paso de diagnóstico (no como
+arreglo): si se repite, jugar una sesión con la generación apagada (F10)
+y ver si vuelve.
+
+**No se encontró la causa, así que no hay arreglo de la causa.** Lo que
+cambió es que la siguiente vez el log lo diga:
+
+| Cambio | Interruptor | Comprobado | Qué mirar |
+|---|---|---|---|
+| A los 5 s de parón y otra vez con el aviso de los 20 s, el log dice dónde está **cada hilo del proceso**: `stall: no frame begun for N s ...; where every thread is:` y una línea por hilo con su id, su nombre, si es el hilo de actualización, de render o el que presenta del título (los papeles de la fase 8), la espera o el sitio de la capa que anotó, y sus 20 marcos de pila más internos como `módulo+desplazamiento` (el del título sale como `larp-image-<hash>.dll+0x...`). También en `stalls.log`. Lo lee `larp_loader::threads_now` con lo que ya usaba `dump_stacks` (`crates/larp-loader/src/stacks.rs`) | `LARP_STALL_THREADS` (activo; `0`/`off` lo apaga; 8 veces por ejecución como mucho) | `a_parked_thread_is_named_with_its_frames` (`larp-loader`): un hilo aparcado en una espera conocida sale por su nombre, con marcos leídos, el más interno del sistema y alguno del ejecutable. Pruebas puras en `stall.rs`: el texto de la línea, el interruptor. Dónde corrieron: abajo | Las líneas, si vuelve a pasar |
+| Notas en los sitios donde un hilo del título puede estar parado dentro de la capa sin ninguna: el sueño del limitador (`FrameWait`), el sueño del driver antes del tick (`ReflexSleep`), el `Present` del swap chain en cualquiera de los dos hilos (`SwapPresent`), el present del título esperando el cerrojo de la generación de frames (`PresentLock`) y dentro de ella (`Generation`), la llamada a la biblioteca del escalador (`UpscalerCall`), las dos esperas de una cola de almacenamiento (`StorageWait`). Los dos sueños no cuentan como causa de un tirón | ninguno: son las mismas escrituras en la línea de caché del propio hilo que ya hacían las demás notas; unas pocas por frame | `stall.rs`: cada nota se lee por su número; una nota dentro de otra devuelve la de fuera; un sueño del limitador no es causa de tirón | Las líneas `hitch:` nombran ahora estas esperas |
+| En esos mismos avisos, el estado de las colas de almacenamiento, sin esperar por su cerrojo: `storage: N queues; commands not submitted, reads waiting for a worker, reads running, status entries not written, failures not reported; staging in use` | con `LARP_STALL_THREADS` | compila; sin prueba de ejecución (su texto no tiene lógica que probar) | Si en un parón quedan lecturas en marcha o entradas de estado sin escribir |
+| `LARP_STACKS_AT_KILL` pasa a estar encendido: al matar el vigilante del título, las pilas completas de todos los hilos | `LARP_STACKS_AT_KILL=0` lo apaga | ya existía; cambia el valor por defecto | — |
+
+Cómo se hizo seguro leer los hilos: cada hilo se suspende solo mientras el
+sistema copia su contexto y su pila a memoria reservada antes
+(`SuspendThread`, `GetThreadContext`, `ReadProcessMemory`, `ResumeThread`);
+entre suspender y reanudar no se toma ningún cerrojo, no se reserva
+memoria y no se escribe nada, así que un hilo detenido con el cerrojo del
+montón, del cargador o del log no puede parar al vigilante. El recorrido
+de la pila se hace después, sobre la copia. La línea propia del parón sale
+**antes** de tocar ningún hilo.
+
+Qué hacer si vuelve a pasar: no relanzar antes de guardar
+`~/.local/share/larp/play.log` (se sobrescribe en el siguiente arranque),
+`data/stalls.log` y `data/7952987A/crashes.log` (en Windows, los del
+directorio de datos de `larp`). Con esas líneas se sabe en qué llamada
+estaba cada hilo del título. `LARP_TITLE_WATCHDOG=0` (ya existía) le dice
+al vigilante que no mate: sirve para ver si el parón termina solo, no
+como arreglo.
+
+Comprobado, y dónde (commit `2fe151f`, el juego cerrado en los dos PCs):
+
+- PC de Windows (RTX 5070 Ti): `cargo build --release -p larp` bien, 72 s,
+  sin avisos nuevos; `a_parked_thread_is_named_with_its_frames` pasa; las
+  6 pruebas de `stall::tests` pasan; `cargo test --workspace
+  --no-fail-fast` sin fallos (larp 41, larp_core 25, larp_formats 38,
+  larp_game 61, larp_gpu 205, larp_hle 161, larp_loader 6, larp_shader 48).
+- PC de Linux (RX 9060 XT): `./linux/build.sh` bien, 30 s, sin avisos
+  nuevos; `./linux/run.sh --dry-run` código 0; y
+  `a_parked_thread_is_named_with_its_frames` **pasa bajo Proton
+  Experimental** (el exe de pruebas de `larp-loader` hecho con `cargo
+  xwin test --no-run` y ejecutado con `umu-run` en un prefijo desechable):
+  leer dónde está otro hilo (suspender, contexto, copia de pila,
+  recorrido, `módulo+desplazamiento`) funciona bajo Wine, que es donde
+  ocurrió el parón.
+- Aquí: `tools/check-windows.sh` (el único aviso es el de siempre) y las
+  pruebas de Linux.
+- **Sin comprobar:** las líneas en un parón real (ninguna prueba para el
+  título 5 s), y por tanto cuánto ocupan con los hilos reales del juego
+  (unos 100 hilos, una línea cada uno).
+
+No se hizo, y por qué:
+
+- Alimentar al vigilante durante un parón así: el mecanismo existe
+  (`pipeline/make.rs`, `feeder`) pero solo para esperas que la capa conoce
+  (pipelines). Aquí no había ninguna espera de la capa: alimentarlo
+  convertiría un cierre en un bloqueo sin fin.
+- Auditar `dstorage.rs` en busca de una entrada de estado que no se
+  escriba: sin indicio de cuál, es buscar a ciegas; la línea `storage:` lo
+  dirá.
+- Desensamblar `+0x2215c35` del título: no hay archivos del juego aquí.
+
+### Parte B: el coste por draw de la capa en el hilo que envía
+
+Medido en el PC de Linux (`perf record -g`, 30 s, 146.747 muestras, unos
+7.000 draws por frame, 25-29 fps): `submissions: preparing` 12,7 ms de un
+frame de 37,3 ms, dentro del `ExecuteCommandLists` del título (15,7 ms),
+en el hilo que presenta (15,1 ms de procesador por frame). Escala con los
+draws: 3 ms con 1.500, 6 con 4.400, 12-14 con 7.000-8.000.
+
+**Qué es «preparing», por el código** (`host.rs`, `Host::submit`): el
+tiempo desde que el envío tiene su número hasta que sus listas están
+listas para el host, menos las esperas por envíos en vuelo. Dentro, por
+orden: la pregunta única al diario de escrituras (un pase por todos los
+pasos de todas las listas para reunir los tramos, `ask_once`); los pasos
+de cada lista (`run_deferred`: copias, rellenos, refrescos y
+declaraciones de escritura de shaders; upstream contó 14.000 pasos por
+frame); el preludio de cada lista; el vaciado de los refrescos
+(`Batch::flush`, repartido en hilos desde 4 copias); las instantáneas;
+los envíos de texturas, de piezas y del heap; y el trabajo de la tarjeta
+antes de las listas (`card_before`). Antes y después, fuera de
+«preparing» pero dentro del `ExecuteCommandLists` del título: el plan de
+orden en la tarjeta (`plan_card_order`, otro pase por todos los pasos,
+con una copia contada de cada copia que nombran), la comprobación contra
+los vuelos, el barrido, las vistas que esperaban (`make_waiting`), el
+`ExecuteCommandLists` del host y lo de después.
+
+**Qué dice el perfil, y qué no.** 1 % de las muestras son unos 3,4 ms de
+procesador por frame sumando todos los hilos (el proceso gastaba 343 ms
+por frame). El hilo que presenta, con 15,1 ms, es el 4,4 % de las
+muestras. El perfil que se guardó está cortado por módulo y por función,
+**no por hilo ni por cadena de llamadas**, y el `perf.data` se borró tras
+el informe. Lo que permite afirmar:
+
+- El código propio de `host.rs` es el 0,48 % (1,6 ms por frame entre
+  todos los hilos): de los 12,7 ms de «preparing», al menos 11 están en lo
+  que `Host::submit` llama, no en sus bucles.
+- `larp_gpu::draw` (4,06 %, 14 ms por frame: `State::stand`,
+  `stage_lists`, `list_entry`, `bind`, `readable`) y `larp_gpu::descriptor`
+  (3,10 %) son de los hilos que **graban** (9 hilos, 83,5 ms sumados, 17 en
+  el más cargado, en un frame de 37): corren en paralelo y ninguno llena
+  el frame. Abaratarlos no acorta el tramo en serie.
+- Lo que el hilo que envía gasta en el kernel (preguntas al diario), en
+  vkd3d-proton y RADV (preludios, copias, el `ExecuteCommandLists` del
+  host), en `memcpy` y en `larp_read_in_place_at` no se puede separar de
+  lo que gastan ahí los otros 26 hilos.
+
+**Por eso no entra ninguna optimización en esta fase.** El encargo pedía
+decir la ganancia esperada en ms antes de escribir código y no meter nada
+que esperase menos de 1 ms de los 12,7; con un perfil que no separa el
+hilo que envía, ninguna de las candidatas llega a esa cifra con evidencia
+(la fase 6 ya enseñó lo que cuesta cambiar sin ella). Lo que entra es la
+medida que faltaba, que sí se puede comprobar aquí:
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| Cuarta línea de `frame costs`: `submissions by stage, per frame ... (X ms in all): <etapa> N ms, ...`, cada 5 s y una vez por minuto la de la ejecución: el tiempo del hilo que envía en cada etapa de `Host::submit` (las 17 que ya marcaba `submitzones.rs` para el perfilador: el cerrojo, el plan, la comprobación contra los vuelos, el barrido, las vistas que esperaban, la pregunta al diario, los pasos de las listas, los preludios, el vaciado de refrescos, las instantáneas, los envíos de piezas, de texturas, pequeños y del heap, el trabajo de la tarjeta antes, el `ExecuteCommandLists` del host, lo de después, y la espera de un envío esperado), de mayor a menor, sin las de menos de 0,01 ms. «preparing» es la suma desde la pregunta al diario hasta el trabajo de la tarjeta antes, menos sus esperas por vuelos | `LARP_FRAME_COSTS` (el de la fase 8; `0` no lee ningún reloj ni dice la línea). Añade unas 17 lecturas de reloj por envío (unas 170 por frame con 10 envíos) y una suma atómica por etapa | Prueba unitaria en `framecosts.rs` (el texto, el orden, lo que se deja fuera, y que las etapas son las 17 primeras de `Place`). Dónde corrió: abajo | La línea, en una escena de más de 6.000 draws |
+
+Candidatas, para cuando la línea y un perfil por cadena de llamadas digan
+dónde están los 12,7 ms (ninguna está hecha):
+
+- Si mandan «the lists' steps» o «the write-watch asking»: los pases
+  repetidos por todos los pasos de un envío (`ask_once`, `plan_card_order`
+  con su `Arc::clone` por paso, `late_blocked`, `run_deferred` con una
+  búsqueda en `PLANNED` por paso, `Touch::of`); un índice por lista hecho
+  al grabar los evitaría, y eso sí es estado por lista que los hilos que
+  graban pueden dejar hecho.
+- Si manda «preludes» o «the card's work before the lists»: es tiempo del
+  host (vkd3d-proton y RADV grabando listas nuestras); lo decide el camino
+  Vulkan (`docs/vulkan.md`), no esta capa.
+- Si manda «the host's ExecuteCommandLists and signals»: igual.
+- Si manda «the refreshes' flush»: son las copias de memoria del título
+  (fase 2), ya repartidas en hilos.
+
+`zlib_rs::inflate` (3,4 %) y el audio (`opus`, `xma`, 2,2 %) corren en los
+hilos de almacenamiento y de audio, no en el tramo en serie; no se vio
+nada que sobre: se dejan.
+
+Qué mandar de la siguiente sesión (escena de más de 6.000 draws, un par
+de minutos):
+
+- tres o cuatro grupos de las **cuatro** líneas `frame costs per frame
+  since the last such line` con su línea `host: N fps`, y las últimas
+  `over the run`;
+- un `perf record -F 499 -g` de 30 s del proceso en esa escena, **sin
+  borrar el `perf.data`** hasta sacar: las muestras por hilo, y de las
+  muestras cuya cadena pasa por `Host::submit`, el tiempo propio por
+  (módulo, función) y el inclusivo por la función que `Host::submit` llama
+  directamente;
+- si hubo un parón: lo de la parte A.
+
+No se hizo, y por qué:
+
+- Ninguna optimización de `draw.rs` (`stand`, `stage_lists`,
+  `list_entry`, `bind`): es trabajo de los hilos que graban, en paralelo;
+  la ganancia esperada en el tramo en serie es 0.
+- Mover trabajo del envío a los hilos que graban, o repartir los pasos de
+  las listas en hilos al enviar: los pasos de una lista se ejecutan en
+  orden con los de las demás (un paso que escribe memoria del título
+  vacía los refrescos pendientes de todas), así que no es estado por
+  lista; sin saber qué etapa manda no hay con qué justificar el riesgo.
+- Cortar el perfil existente por hilo: el `perf.data` ya no existe.

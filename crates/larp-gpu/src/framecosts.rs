@@ -308,6 +308,57 @@ pub(crate) fn add(of: Once, n: u64) {
     }
 }
 
+/// The stages of a submission that are timed, in the order of
+/// `crate::submitzones::Place`'s first ones, and what the line calls each.
+const STAGE_NAMES: [&str; 17] = [
+    "waiting for the submission lock",
+    "the card-order plan",
+    "the check against the flights (its waits for them included)",
+    "the sweep",
+    "views that waited and the begin",
+    "the write-watch asking (its rechecks' waits included)",
+    "the lists' steps",
+    "preludes",
+    "the refreshes' flush",
+    "snapshots",
+    "buffer piece sends",
+    "texture sends",
+    "small and heap sends",
+    "the card's work before the lists",
+    "the host's ExecuteCommandLists and signals",
+    "after the send",
+    "a waited-for submission's wait and return",
+];
+
+/// Microseconds in each stage of [`STAGE_NAMES`], all submitting threads,
+/// since the start.
+static STAGE_US: [AtomicU64; STAGE_NAMES.len()] = [const { AtomicU64::new(0) }; STAGE_NAMES.len()];
+
+/// A submitting thread was `us` microseconds in stage `at` of a submission
+/// (`crate::submitzones`; a place that is no stage of one is not counted).
+pub(crate) fn stage(at: usize, us: u64) {
+    if let Some(sum) = STAGE_US.get(at) {
+        sum.fetch_add(us, Relaxed);
+    }
+}
+
+/// The line of the submissions' stages: `us` over `frames` frames, the
+/// longest first, those under a hundredth of a millisecond a frame left
+/// out. "preparing" of the first line is the stages from the write-watch
+/// asking to the card's work before the lists, less their waits for
+/// flights.
+fn stages_line(over: &str, us: &[u64; STAGE_NAMES.len()], frames: u64) -> String {
+    let frames = frames.max(1) as f64;
+    let mut by: Vec<(f64, &str)> = us.iter().zip(STAGE_NAMES).map(|(&us, name)| (us as f64 / 1e3 / frames, name)).collect();
+    by.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let said: Vec<String> = by.iter().filter(|(ms, _)| *ms >= 0.01).map(|(ms, name)| format!("{name} {ms:.2} ms")).collect();
+    format!(
+        "  submissions by stage, per frame {over} ({:.1} ms in all): {}",
+        us.iter().sum::<u64>() as f64 / 1e3 / frames,
+        if said.is_empty() { "nothing".to_owned() } else { said.join(", ") }
+    )
+}
+
 /// A swap chain's `Present` took `took`.
 pub(crate) fn swap_present(took: Duration) {
     add(Once::SwapPresents, 1);
@@ -564,6 +615,8 @@ pub(crate) struct Costs {
     sums: [Sums; 3],
     /// When the run's lines were last said.
     said: Option<Instant>,
+    /// [`STAGE_US`] as the last line read it.
+    stages: [u64; STAGE_NAMES.len()],
 }
 
 // SAFETY: the handles are thread handles of this process, used by
@@ -628,6 +681,7 @@ impl Costs {
             threads: Vec::new(),
             sums: [const { Sums::new() }; 3],
             said: None,
+            stages: [0; STAGE_NAMES.len()],
         }
     }
 
@@ -774,6 +828,10 @@ impl Costs {
             return;
         }
         self.say(WINDOW, "since the last such line");
+        let stages: [u64; STAGE_NAMES.len()] = std::array::from_fn(|i| STAGE_US[i].load(Relaxed));
+        let since: [u64; STAGE_NAMES.len()] = std::array::from_fn(|i| stages[i].saturating_sub(self.stages[i]));
+        self.stages = stages;
+        tracing::info!("{}", stages_line("since the last such line", &since, self.sums[WINDOW].frames));
         self.sums[WINDOW] = Sums::new();
         for thread in &mut self.threads {
             thread.cpu_in[WINDOW] = 0;
@@ -783,6 +841,7 @@ impl Costs {
         }
         self.said = Some(Instant::now());
         self.say(RUN, "over the run");
+        tracing::info!("{}", stages_line("over the run", &stages, self.sums[RUN].frames));
         if self.sums[SLOW].frames > 0 {
             self.say(SLOW, "over the run's frames of 50 ms or longer");
         }
@@ -956,6 +1015,22 @@ mod tests {
              from 4.0 threads, 30.0 ms summed (0.50 of the frame's time; 15.0 ms on the busiest); in any call of the layer \
              by thread: update 0.0 ms, render 15.0, presenting 0.0, the others 15.0"
         );
+        // The stages: per frame, the longest first, the negligible left out.
+        let mut us = [0u64; super::STAGE_NAMES.len()];
+        us[crate::submitzones::Place::Steps as usize] = 24_000;
+        us[crate::submitzones::Place::Flush as usize] = 8_000;
+        us[crate::submitzones::Place::Execute as usize] = 30_000;
+        us[crate::submitzones::Place::Sweep as usize] = 20;
+        assert_eq!(
+            super::stages_line("over the run", &us, 4),
+            "  submissions by stage, per frame over the run (15.5 ms in all): the host's ExecuteCommandLists and signals \
+             7.50 ms, the lists' steps 6.00 ms, the refreshes' flush 2.00 ms"
+        );
+        assert_eq!(
+            super::stages_line("since the last such line", &[0; super::STAGE_NAMES.len()], 0),
+            "  submissions by stage, per frame since the last such line (0.0 ms in all): nothing"
+        );
+        assert_eq!(crate::submitzones::Place::Sync as usize + 1, super::STAGE_NAMES.len());
         let mut none = Sums::new();
         none.add(&frame(20, false));
         assert_eq!(

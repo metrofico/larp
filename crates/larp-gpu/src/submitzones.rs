@@ -87,6 +87,22 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// The stage of a submission this thread is in and since when, for the
+    /// frame costs' line of them (`crate::framecosts::stage`): in every
+    /// build, a clock read at each stage's mark, some seventeen a
+    /// submission.
+    static TIMED: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The stage this thread was in ends now, its time counted, and `next`
+/// begins (`None`: the submission is over); what stood before.
+fn timed(next: Option<usize>) -> Option<(usize, std::time::Instant)> {
+    let now = std::time::Instant::now();
+    let before = TIMED.with(|t| t.replace(next.map(|stage| (stage, now))));
+    if let Some((stage, since)) = before {
+        crate::framecosts::stage(stage, (now - since).as_micros() as u64);
+    }
+    before
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +145,41 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// A submission whose stages are timed ([`TIMED`]).
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    // (A submission inside another's stage is not timed apart: its time
+    // is that stage's.)
+    let timed = crate::framecosts::on() && TIMED.with(|t| t.get().is_none());
+    if timed {
+        self::timed(Some(Place::Lock as usize));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            timed(None);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +194,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if TIMED.with(|t| t.get().is_some()) {
+        timed(Some(place as usize));
+    }
     if !larp_tracy::ON {
         return;
     }
