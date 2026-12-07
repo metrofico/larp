@@ -55,7 +55,8 @@ Fuentes usadas, y cómo se citan:
    SPIR-V es una segunda etapa que solo se justifica si la medición dice
    que la conversión pesa.
 5. **El techo, dicho sin adornos.** En el PC de Linux la tarjeta tiene
-   trabajo en cola el 84-97 % del frame en juego. Quitar una capa de CPU no
+   trabajo en cola del 84 al 97 % del frame en las escenas cargadas (70 %
+   en el bloque más ligero). Quitar una capa de CPU no
    sube los fps donde manda la tarjeta. Donde puede rendir: escenas con
    muchos draws donde manda la CPU, procesadores más modestos, y sobre
    todo el camino de compilación de pipelines (el arranque de horas tras
@@ -436,8 +437,8 @@ FSR), bloques de 5 s leídos del `play.log` por la sesión de ese PC:
 
 Lo que dicen, y lo que no:
 
-- La tarjeta tiene trabajo en cola entre el 84 y el 97 % del frame en todos
-  los bloques de juego. **Mientras eso sea así, ahorrar CPU no sube los
+- La tarjeta tiene trabajo en cola entre el 84 y el 97 % del frame en los
+  nueve bloques leídos salvo uno (70 %, con 1.101 draws). **Mientras eso sea así, ahorrar CPU no sube los
   fps**: el frame dura lo que tarda la tarjeta. La ganancia esperable en
   fps en esas escenas, en ese PC, hoy, es cercana a cero.
 - Aviso sobre esa medida: «en cola» no es «ocupada». Un frame cuya CPU
