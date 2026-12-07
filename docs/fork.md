@@ -2498,3 +2498,244 @@ No se hizo, y por qué:
   vacía los refrescos pendientes de todas), así que no es estado por
   lista; sin saber qué etapa manda no hay con qué justificar el riesgo.
 - Cortar el perfil existente por hilo: el `perf.data` ya no existe.
+
+## Fase 12: el heap gráfico alimentado, sin la cola de copia
+
+Encargo: reducir el tiempo que la tarjeta pasa sin ejecutar listas dentro
+de un frame y lo que cuestan en procesador los envíos. **No se tocó
+`crates/larp-shader/src`: nadie retraduce por esta fase.** Los bytes que
+llegan a la tarjeta son los mismos; cambia por dónde llegan.
+
+### La medición de partida
+
+PC de Linux (RX 9060 XT, RADV de Mesa 26.3.1, vkd3d-proton, perfil Series
+S, FSR), sesión del 7 dic 03:43-04:44 UTC con `LARP_CARD_TIMES=1`, build
+`652cb91`. Por frame:
+
+| Momento | 03:48 | 04:15 | 04:00 | 04:44 |
+|---|---|---|---|---|
+| draws, fps | 1.312, 49,9 | 3.788, 32,2 | 8.618, 27,2 | 7.504, 27,7 |
+| `submissions by stage`: total | 3,8 ms | 6,9 | 10,1 | 11,7 |
+| de eso `small and heap sends` | 0,94 ms | 3,18 | 5,70 | 6,39 |
+| cola gráfica (`the card's time by what ran`) | 16,87 ms | 18,03 | 28,57 | — |
+| `between lists` | 3,50 ms | 8,54 | 9,89 | — |
+| `... sent and not begun, behind a wait for the copy queue` | 1,17 ms | 2,65 | 2,33 | — |
+| `... a submission not yet sent` | 0,27 ms | 3,47 | 4,61 | — |
+
+Y de las 04:44 (7.500-8.400 draws):
+
+- `the copy queue per frame: copies sent (MB) of the fed graphics heap
+  6930.5 (30.62), of buffer objects 81.5 (18.06), of taken buffers 9.0
+  (4.56), of pieces 118.9 (2.16); 8.0 lists, 8.0 fence signals; host
+  submissions put behind it 8.0, of them 8.0 it had not reached`: todos
+  los envíos esperan a la cola de copia, y de sus 7.140 copias por frame
+  6.930 son del heap.
+- `the fed graphics heap's copies by where they lie`: 7,9 envíos de 8.304
+  copias; 1.329 empiezan antes del final de la anterior, 175 justo en él
+  (69 con sus trozos de subida también contiguos), 1.561 a menos de 64
+  bytes, 5.098 a menos de 4.096 (1.176 KB de huecos), 132 más lejos: 140
+  bloques si se fusionaran con sus huecos.
+- `the time submissions stood sent and not begun` (04:32): tras la espera
+  por la cola de copia, 3,97 ms en 9,4 tramos; **2,77 ms de ellos en 1,8
+  tramos** de envíos que llegaron con la cola gráfica ya vacía (los otros
+  7,6 se habían enviado 7 ms antes de que acabara la lista anterior y
+  esperan 0,16 ms cada uno, lo mismo que los envíos sin espera). Es
+  decir: la espera cuesta cuando la tarjeta ya está parada esperando a la
+  CPU, y cuesta lo que tarda la cola de copia en ejecutar lo suyo.
+- `compute queue 0.00 ms in 0 kinds`: en esta sesión todo va por la cola
+  gráfica del host.
+- `card memory the CPU maps supported=true way="GPU_UPLOAD"`.
+
+### Qué se leyó
+
+- `crates/larp-gpu/src/heapfeed.rs`: el heap gráfico del título es un solo
+  buffer en la memoria de la tarjeta. Cada anuncio del título (`written`,
+  línea 587) toma los bytes de la memoria del título a memoria de subida
+  bajo el cerrojo de la alimentación (`Feed::queue`, 402) y encola una
+  copia; antes de cada envío (`take_for_send`, 1729) las copias van a la
+  cola de copia. Los tramos que solo escribe la tarjeta (`cards_own`, los
+  heaps de frame 4 y 5) se rechazan; lo que los shaders escriben en el
+  heap vive solo en el buffer de la tarjeta (`Shadow::writes_stay`,
+  `shadow.rs`).
+- `crates/larp-gpu/src/host.rs`: `small_and_heap_send` (6904) junta las
+  copias de piezas, objetos y heap; `copy_send_refs` (7177) las ordena
+  (`copy_runs_core`, 300: descarta las cubiertas por otras posteriores y
+  separa en tandas las que se pisan), une las exactamente contiguas en
+  destino **y** en origen, graba un `CopyBufferRegion` por copia y ejecuta
+  la lista en la cola de copia; `behind_copies` (7319) señala su valla y
+  pone un `Wait` en la cola del envío. La etapa `small and heap sends` de
+  `frame costs` es el tramo `Place::SmallSend` de `Host::submit` (9973):
+  todo lo anterior, llamadas al host incluidas.
+- `crates/larp-gpu/src/queues.rs:8-13`: por qué la cola de copia no se
+  ordena contra el trabajo anterior de ninguna cola: son copias de bytes
+  «that a title event says are final and that no list still to run
+  depends on as they were (the fed graphics heap, buffer objects, taken
+  buffers, the pieces' bytes)». Y `host.rs:6887`: «On the console a CPU
+  write there is seen by all GPU work that has not run».
+- `crates/larp-gpu/src/cardzones.rs:45-55`: las listas de la cola de copia
+  no llevan timestamps; lo que cuestan a las colas del host es el tiempo
+  que los envíos pasan detrás de su espera.
+- vkd3d-proton (`/home/user/third_party/vkd3d-proton`, `16ff748`):
+  `libs/vkd3d/device.c:3138-3142`, la cola de copia va a una familia de
+  solo transferencia si el driver la expone y si no a la de cómputo;
+  `command.c:24666-24720` (`d3d12_command_queue_needs_cpu_waits`: «RADV
+  where transfer queue are not exposed and we're oversubscribed for
+  COMPUTE + COPY») y `25033-25091`: el `Wait` de una cola gráfica sobre
+  la valla de otra se resuelve como una espera de semáforo en su
+  siguiente `vkQueueSubmit`. `device.c:9678`: `GPUUploadHeapSupported`
+  sale de `memory_info.has_gpu_upload_heap`. No se leyó el código de RADV
+  (no está aquí): cómo ejecuta cada `vkCmdCopyBuffer` queda sin
+  comprobar.
+- `git log -- crates/larp-gpu/src/heapfeed.rs`: en este repositorio la
+  historia de upstream llega aplastada (dos commits); las razones están en
+  los comentarios de los módulos, que son los citados.
+
+### Qué se cambió
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| **Alimentación directa.** El buffer del heap se coloca en un heap `D3D12_HEAP_TYPE_GPU_UPLOAD` (memoria de la tarjeta que la CPU mapea; `Host::mapped_uav_buffer_in_heap`, `host.rs:15082`) y queda mapeado. Cada anuncio escribe sus bytes de la memoria del título **directamente en el buffer**, en su desplazamiento, bajo el mismo cerrojo y en el mismo orden que antes (`heapfeed.rs`, `put`, 311; `Feed::queue`, 402), seguido de un `sfence`. Del heap ya no hay memoria de subida, ni copias, ni lista en la cola de copia. Antes de enviar las listas, el envío toma y suelta el cerrojo (`landed`, 302): un anuncio a medias en otro hilo termina de escribir antes, como antes el envío esperaba en ese cerrojo. Si el host no tiene esos heaps, o el heap o el mapeo fallan, se alimenta por la cola de copia como antes, sin tocar nada. Las demás clases de la cola de copia (objetos, buffers tomados, piezas) no cambian | `LARP_HEAP_FEED_DIRECT` (activo; `0`/`off` deja el camino anterior) | `tools/check-windows.sh` sin avisos nuevos; pruebas de abajo | Todo lo de «Qué comparar» |
+| Línea nueva con `LARP_CARD_TIMES`: `the fed graphics heap's announcements (LARP_CARD_TIMES), per frame: N ranges, X MB, the feed's lock held by them T microseconds; ...`, con los dos caminos (dice cuál) | con `LARP_CARD_TIMES` | compila | Es el coste que la alimentación directa puede subir: ver abajo |
+| La línea de arranque dice el camino: `the title's graphics heap ...: one buffer in the card's memory that the CPU maps, written from title memory at the title's announcements (LARP_HEAP_FEED_DIRECT; no copy queued or sent for it)`; y `perf: fed graphics heap written straight into a card buffer the CPU maps (LARP_HEAP_FEED_DIRECT) on=true` | — | — | — |
+
+**Por qué es el mismo resultado.** Los bytes son los mismos y se toman en
+el mismo momento (el anuncio). Lo que cambia es cuándo están en la
+tarjeta: antes, cuando la cola de copia ejecutaba la copia enviada con el
+envío siguiente; ahora, al volver el anuncio. Las listas ya enviadas que
+aún no han corrido los ven antes. Eso ya podía pasar: la cola de copia no
+se ordena detrás del trabajo anterior de la cola gráfica, precisamente
+porque upstream afirma que ninguna lista por correr depende de esos bytes
+como eran (`queues.rs:8-13`), y es el orden de la consola, donde el heap
+es memoria compartida. Lo que la tarjeta escribe (los tramos `cards_own`
+y cualquier escritura de shaders) no se toca: solo se escriben los tramos
+anunciados, igual que antes.
+
+**Por qué activo por defecto.** La regla del fork pide una prueba que
+ejerza el camino nuevo y dé lo mismo que el viejo. Hay dos:
+
+- `heapfeed::tests::the_direct_feed_leaves_the_card_buffer_as_the_queued_copies_do`
+  (sin tarjeta): 4.000 anuncios al azar sobre una memoria «del título»
+  que se va escribiendo entre ellos, con tramos propios de la tarjeta; en
+  cada envío el buffer alimentado directo es byte a byte el que dejan las
+  copias encoladas, y los tramos de la tarjeta quedan intactos.
+- `host::mapped_heap_tests::bytes_written_into_the_mapped_card_heap_are_the_ones_the_card_reads`
+  (`--ignored`, en el dispositivo de la capa): lo escrito por el mapeo es
+  lo que la tarjeta copia fuera, por el propio buffer y por otro colocado
+  en otra línea del mismo heap (los que hace `Shadow::on_element` para las
+  vistas tipadas), y lo sobrescrito después es lo que lee una lista
+  posterior.
+
+Lo que ninguna prueba puede decir sin el juego es que el título no tenga
+una lista pendiente que dependa de bytes viejos durante los pocos
+milisegundos que ahora se adelantan: es la misma condición de la que ya
+dependía la cola de copia, pero la ventana es mayor. **Si aparece
+geometría o iluminación corrupta que antes no estaba, `LARP_HEAP_FEED_DIRECT=0`
+vuelve al camino anterior** y hay que decirlo.
+
+### Qué se buscó antes de escribirlo
+
+- Buffers con acceso no ordenado en heaps `GPU_UPLOAD` ya existen en el
+  repo: las ventanas mapeadas (`shadow.rs:408`, `window_mapped_for`) y el
+  directorio de páginas (`memory.rs:241`); `Host::card_mapped_buffer_as`
+  los hace «committed». Lo nuevo es uno colocado en un heap propio, que el
+  heap alimentado necesita por sus buffers en otras líneas.
+- `LARP_OPT_COPY_BATCH` (upstream) ya une copias contiguas en destino y
+  origen: de 8.304 copias solo 69 lo son.
+- `LARP_RADV_TRANSFER_QUEUE=1` (upstream, opcional, `linux/run.sh:252`;
+  `docs/troubleshooting-and-crashes.md` lo da como «~2x» en una RX 7900
+  XTX): pone `RADV_EXPERIMENTAL=transfer_queue` para que la cola de copia
+  tenga cola propia en vez de compartir la de cómputo. No está puesto en
+  el PC del usuario. Es un interruptor experimental del driver; no se
+  activa por defecto. Es el A/B más barato que queda (abajo).
+
+### Comprobado, y dónde
+
+Commit `6b84b8b`.
+
+- Aquí: `tools/check-windows.sh` (los avisos de siempre, ninguno nuevo;
+  `clippy -p larp-gpu` no nombra nada de lo añadido) y `cargo test -p
+  larp-shader -p larp-formats -p larp-core`.
+- PC de Linux (RX 9060 XT, RADV, **con el juego en marcha** en la misma
+  tarjeta y sin tocarlo): el exe de pruebas de `larp-gpu` hecho con `cargo
+  xwin test -p larp-gpu --lib --no-run` (54 s) y ejecutado con `umu-run`
+  y Proton Experimental en un prefijo desechable:
+  - `heapfeed::tests::the_direct_feed_leaves_the_card_buffer_as_the_queued_copies_do ... ok`;
+  - `host::mapped_heap_tests::bytes_written_into_the_mapped_card_heap_are_the_ones_the_card_reads ... ok`
+    (0,44 s; ninguna línea `no heaps in the card's memory`): en
+    vkd3d-proton sobre esa tarjeta, un heap `GPU_UPLOAD` con un buffer de
+    acceso no ordenado colocado y mapeado funciona, y la tarjeta lee lo
+    que la CPU escribe, también por un segundo buffer colocado en el
+    mismo heap.
+  - El build de release compila (82 s, a una carpeta aparte, sin avisos
+    nuevos). **`./linux/build.sh` y `./linux/run.sh --dry-run` no se
+    ejecutaron**: el juego seguía abierto con el exe anterior (`6e34d55`)
+    y la sesión del PC no compila encima ni pisa su `play.log`. Quedan
+    para cuando el usuario cierre el juego.
+- **No hay medición posterior**: ninguna sesión de juego ha arrancado con
+  este build. Los números de «después» no existen todavía.
+- Windows: sin ejecutar nada (esta fase no tuvo la sesión de ese PC).
+
+### Qué comparar en la siguiente sesión (con `LARP_CARD_TIMES=1`, que ya está puesto)
+
+En una escena de 7.000-8.500 draws, contra los números de arriba:
+
+1. Arranque: `the title's graphics heap ...` debe decir `that the CPU
+   maps, written from title memory`. Si dice `through the copy queue`, el
+   heap mapeado no se pudo hacer (habrá un `WARN host buffers: no heap in
+   the card's memory that the CPU maps`).
+2. `the copy queue per frame`: `of the fed graphics heap` debe ser 0.0
+   (0.00) (antes 6.930 copias, 30,6 MB). Mirar cuántas `lists` y `host
+   submissions put behind it` quedan (antes 8,0 y 8,0): son las de
+   objetos, buffers tomados y piezas.
+3. `submissions by stage`: `small and heap sends` (antes 6,4-6,7 ms a
+   7.500-8.400 draws; 3,2 a 3.800). Se espera por debajo de 1 ms: quedan
+   unas 210 copias de 7.140.
+4. `the card's time by what ran`: `between lists: a submission sent and
+   not begun, behind a wait for the copy queue` (antes 2,3-4,0 ms) y
+   `between lists: a submission not yet sent` (antes 3,5-4,6 ms). La
+   primera debe bajar (la cola de copia ejecuta 25 MB en vez de 55 y 200
+   órdenes en vez de 7.000); cuánto, no se sabe.
+5. `the fed graphics heap's announcements`: `the feed's lock held by them
+   N microseconds`. **Es lo que puede empeorar**: los anuncios escriben
+   ahora unos 30 MB por frame en memoria de la tarjeta a través del bus
+   en vez de en memoria del PC. No hay valor anterior en el log (la línea
+   es nueva): para tenerlo, una sesión con `LARP_HEAP_FEED_DIRECT=0` en la
+   misma escena.
+6. `host: N fps` y `the title's ExecuteCommandLists` de `frame costs`
+   (antes 11,2-11,3 ms a 8.000 draws).
+7. La imagen: geometría, pieles, sombras y luces como antes.
+
+### No se hizo, y por qué
+
+- **Fusionar copias vecinas con sus huecos** (8.304 → 140 bloques): los
+  bytes del hueco tendrían que salir de la memoria del título, y lo que
+  los shaders escriben en el heap solo está en el buffer de la tarjeta;
+  nada en el código dice que esas escrituras caigan solo en `cards_own`.
+  Copiar un hueco podría pisar una escritura de la tarjeta. Con la
+  alimentación directa deja de hacer falta.
+- **Las copias en la propia cola gráfica como preludio** (quitar la espera
+  entre colas): no reduce las 7.000 órdenes por frame, mete su tiempo en
+  la cola gráfica y cambia el orden frente a las listas anteriores. La
+  alimentación directa quita la copia entera.
+- **Objetos, buffers tomados y piezas directos también** (82 + 9 + 119
+  copias, 25 MB por frame, que siguen haciendo esperar a los envíos): cada
+  uno es un buffer propio con su ciclo de vida (`shadow.rs`,
+  `uploaded_copy`, `owned_sends`; los objetos salen de la clase cuando un
+  shader los escribe). Es el siguiente paso si la línea 4 de arriba sigue
+  alta.
+- **`LARP_RADV_TRANSFER_QUEUE=1` por defecto**: experimental en Mesa.
+- **Enviar antes los envíos**: `a submission not yet sent` es la tarjeta
+  esperando a la CPU; lo que la acorta es que el hilo que envía tarde
+  menos, que es lo que hace este cambio.
+- **«texture sends»** (2,3-2,8 ms por frame, la segunda etapa): es
+  `texevents`, fuera del encargo.
+
+Sin comprobar:
+
+- Todo con el título: ni la imagen ni los tiempos.
+- Windows (RTX 5070 Ti): `CreateHeap` con `GPU_UPLOAD` y buffers
+  colocados con acceso no ordenado en el driver de NVIDIA; la prueba del
+  dispositivo es la que lo dice
+  (`cargo test -p larp-gpu --lib -- --ignored --test-threads=1 bytes_written_into_the_mapped_card_heap_are_the_ones_the_card_reads`).
+  Si el heap no se puede hacer, la capa sigue por la cola de copia.
+- Lo que tardan las escrituras por el bus (punto 5).
