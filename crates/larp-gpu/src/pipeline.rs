@@ -977,6 +977,25 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// `read` says where every other thread is (`larp_loader::threads_now`:
+/// id, name, innermost frames); the stall observer says it 5 s into a stall
+/// and with the stall's report (`crate::stall`, `LARP_STALL_THREADS`).
+pub fn threads_at_stall(read: fn(usize) -> Vec<(u32, String, Vec<String>)>) {
+    crate::stall::threads_with(read);
+}
+
+/// `note` is a line another part says of itself with those (the runtime's
+/// storage queues). It must not wait for a lock.
+pub fn note_at_stall(note: fn() -> String) {
+    crate::stall::note_with(note);
+}
+
+/// Notes, until what this returns is dropped, that this title thread waits
+/// for storage queue `queue` (its running reads, or room in it).
+pub fn storage_wait(queue: u64) -> impl Drop {
+    crate::stall::doing(crate::stall::Doing::StorageWait, queue)
+}
+
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

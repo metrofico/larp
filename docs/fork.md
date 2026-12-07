@@ -10,6 +10,13 @@ Ningún cambio de rendimiento se ha medido con el título, porque aquí no se
 puede ejecutar; la columna «por medir» dice qué línea del log comparar entre
 dos ejecuciones de la misma escena, con el interruptor en cada posición.
 
+Dónde se comprueba: hasta la fase 9, «en GitHub» quiere decir GitHub
+Actions sobre el adaptador por software, y los números de ejecución que se
+citan son historia. **Desde la fase 10 GitHub Actions no se usa** (está
+desactivado en el fork y así se queda): se compila y se prueba en los dos
+PCs del usuario por sus sesiones remotas (`CLAUDE.md`, «Qué se puede
+ejecutar dónde»), en tarjetas reales.
+
 ## Estado tras la primera prueba con el juego (6 dic 2026)
 
 Primera sesión real (RTX 5070 Ti Laptop). Medido:
@@ -149,13 +156,12 @@ leer lo que quede sin leer antes de seguir, igual que antes del cambio.
 Cómo se escribe una prueba así (para las fases siguientes): marcada
 `#[ignore]`, llama a `crate::host::test_adapter()` y luego a
 `crate::host::host()`, y su nombre se añade al paso «Tests on the layer's
-host device» de `.github/workflows/build.yml`, que las ejecuta de una en
-una. Si traduce shaders necesita `crate::shader_replace::open()` (con
+host device» de `.github/workflows/build.yml`, que es la lista que se
+ejecuta de una en una en el PC de Windows (GitHub ya no la ejecuta). Si traduce shaders necesita `crate::shader_replace::open()` (con
 `LARP_SHADER_REPLACE=0` en el entorno). `larp_core::logging::init()` hace
 que los avisos de la capa salgan en la salida de la prueba. Una prueba que
 fija estado global del proceso (la carpeta de la caché de pipelines) va en
-un paso propio. Un push que solo cambia `docs/` o `*.md` no ejecuta nada en
-GitHub.
+un paso propio.
 
 No se hizo, y por qué:
 
@@ -2250,8 +2256,7 @@ cuánto de la CPU del frame es de vkd3d-proton; los escaladores por su API
 de Vulkan (en particular FSR 4 bajo Proton); que dxil-spirv se compile con
 MSVC dentro del build.
 
-GitHub: desde `a9bb2a0` (6 dic, 23:32 UTC) no hay ninguna ejecución; ni el
-push de `638c4ac` ni los de esta fase lanzaron nada, y lanzarla a mano
-responde que Actions está desactivado en el repositorio. No se tocó ese
-ajuste: es del usuario. Hasta que se reactive, lo único que compila y
-prueba el código de Windows son los dos PCs.
+GitHub: desde `a9bb2a0` (6 dic, 23:32 UTC) no hay ninguna ejecución:
+Actions está desactivado en el repositorio y **no se usa** (decisión del
+usuario: compilar en cada PC por su sesión remota es más rápido). Lo que
+compila y prueba el código de Windows son los dos PCs.

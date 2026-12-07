@@ -382,12 +382,14 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
         && record.ExceptionInformation[1] == 0
 }
 
-/// `LARP_STACKS_AT_KILL=1`: on the first such write, every other thread's
-/// stack, to name what the frame loop was stuck in.
+/// On the first such write, every other thread's stack, to name what the
+/// frame loop was stuck in (`LARP_STACKS_AT_KILL=0`: not said). On unless
+/// turned off: one run ended this way with nothing in its log but the
+/// kill's own thread, and the run is over either way.
 fn stacks_at_kill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("LARP_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_STACKS_AT_KILL").is_none_or(|v| v != "0"))
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 

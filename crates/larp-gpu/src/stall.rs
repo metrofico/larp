@@ -68,10 +68,33 @@ pub(crate) enum Doing {
     /// library's call returns when the feature is there, seconds at world
     /// entry in the runs that had a hitch there with no wait of ours noted.
     FeatureMake,
+    /// Asleep until the frame clock's next tick, as the title asked
+    /// (`crate::frame::wait`; argument: the event kind). Paced, not a wait
+    /// for anything: [`Doing::paced`].
+    FrameWait,
+    /// In the driver's sleep before a game tick (`crate::reflex`). Paced.
+    ReflexSleep,
+    /// In the swap chain's `Present` (argument: 0 the title's thread with
+    /// the title's frame, 1 a thread of frame generation with a picture of
+    /// its own).
+    SwapPresent,
+    /// The title's present waiting for the lock it shares with the thread
+    /// that shows frame generation's pictures (`crate::dlssfg`).
+    PresentLock,
+    /// In the upscaler's library, recording its work into a title list
+    /// (argument: 0 DLSS, 1 FSR).
+    UpscalerCall,
+    /// The title's present inside frame generation, with the lock held:
+    /// recording, the generator's library, its submission (`crate::dlssfg`;
+    /// argument: how many pictures are generated to each frame).
+    Generation,
+    /// A title thread waiting for its storage queue's running reads to end
+    /// or for room in it (`larp-hle`'s DirectStorage; argument: the queue).
+    StorageWait,
 }
 
 /// How many [`Doing`] there are.
-const KINDS: usize = 15;
+const KINDS: usize = 22;
 
 impl Doing {
     fn from(n: u32) -> Doing {
@@ -91,8 +114,21 @@ impl Doing {
             Doing::TextureRead,
             Doing::UploadRoom,
             Doing::FeatureMake,
+            Doing::FrameWait,
+            Doing::ReflexSleep,
+            Doing::SwapPresent,
+            Doing::PresentLock,
+            Doing::UpscalerCall,
+            Doing::Generation,
+            Doing::StorageWait,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
+    }
+
+    /// A sleep the title or the driver asked for, each frame: said where a
+    /// thread is, and never what a hitch stood for ([`longest`]).
+    fn paced(self) -> bool {
+        matches!(self, Doing::FrameWait | Doing::ReflexSleep)
     }
 }
 
@@ -202,6 +238,14 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::TextureRead => at!("textures: a submission reads its uploads"),
         Doing::UploadRoom => at!("wait: room for buffer uploads"),
         Doing::FeatureMake => at!("upscaler or frame generation: the library makes the feature"),
+        // Places that have zones of their own, or none by choice.
+        Doing::FrameWait
+        | Doing::ReflexSleep
+        | Doing::SwapPresent
+        | Doing::PresentLock
+        | Doing::UpscalerCall
+        | Doing::Generation
+        | Doing::StorageWait => return larp_tracy::Zone::off(),
     })
 }
 
@@ -281,7 +325,65 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::{Doing, KINDS, Wait, longest, parse_stall_s, thread_line, threads_wanted};
+
+    #[test]
+    fn every_kind_is_read_back_from_its_number() {
+        for n in 0..KINDS as u32 {
+            assert_eq!(Doing::from(n) as u32, n);
+        }
+        assert_eq!(Doing::from(KINDS as u32), Doing::Nothing);
+        assert_eq!(Doing::StorageWait as usize, KINDS - 1);
+    }
+
+    #[test]
+    fn a_paced_sleep_is_no_hitch_s_cause() {
+        let wait = |what, ms| Wait { what, thread: 1, arg: 0, ms };
+        assert_eq!(longest(&[wait(Doing::FrameWait, 90)]), (Doing::Nothing, 0));
+        assert_eq!(
+            longest(&[wait(Doing::FrameWait, 90), wait(Doing::SwapPresent, 40), wait(Doing::ReflexSleep, 70)]),
+            (Doing::SwapPresent, 40)
+        );
+    }
+
+    #[test]
+    fn a_thread_s_line_names_its_role_its_note_and_its_frames() {
+        let frames = ["ntdll.dll+0x9f8a4".to_owned(), "larp.exe+0x41c2d0".to_owned(), "larp-image-b99f.dll+0x2215eca".to_owned()];
+        assert_eq!(
+            thread_line(596, "", 2 | 4, Some((Doing::SwapPresent, 0, 5100)), &frames),
+            "thread 596 \"\" (the title's render, presenting): SwapPresent at 0x0 for 5100 ms; at ntdll.dll+0x9f8a4 < \
+             larp.exe+0x41c2d0 < larp-image-b99f.dll+0x2215eca"
+        );
+        assert_eq!(thread_line(7, "dstorage 2", 0, None, &[]), "thread 7 \"dstorage 2\": nothing noted; stack not read");
+    }
+
+    /// A note inside another shows while it lasts and gives the slot back
+    /// as it was: what [`super::say_threads`] reads for each thread.
+    #[test]
+    fn a_note_within_a_note_puts_the_outer_one_back() {
+        let mine = || {
+            let me = super::thread_id();
+            super::waits().0.into_iter().find(|w| w.thread == me).map(|w| (w.what, w.arg))
+        };
+        assert_eq!(mine(), None);
+        let outer = super::doing(Doing::Generation, 1);
+        assert_eq!(mine(), Some((Doing::Generation, 1)));
+        {
+            let _inner = super::doing(Doing::SwapPresent, 0);
+            assert_eq!(mine(), Some((Doing::SwapPresent, 0)));
+        }
+        assert_eq!(mine(), Some((Doing::Generation, 1)));
+        drop(outer);
+        assert_eq!(mine(), None);
+    }
+
+    #[test]
+    fn the_threads_switch_is_on_unless_zero_or_off() {
+        assert!(threads_wanted(None));
+        assert!(threads_wanted(Some("1")));
+        assert!(!threads_wanted(Some(" 0 ")));
+        assert!(!threads_wanted(Some("off")));
+    }
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -365,7 +467,7 @@ impl Hitches {
 
 /// What the longest of `waits` is for, and its milliseconds.
 fn longest(waits: &[Wait]) -> (Doing, u64) {
-    waits.iter().max_by_key(|w| w.ms).map_or((Doing::Nothing, 0), |w| (w.what, w.ms))
+    waits.iter().filter(|w| !w.what.paced()).max_by_key(|w| w.ms).map_or((Doing::Nothing, 0), |w| (w.what, w.ms))
 }
 
 /// Starts the thread that watches for stalls and hitches, once.
@@ -382,6 +484,8 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // Whether this stall's threads were said at [`THREADS_AFTER_S`].
+            let mut placed = false;
             let mut hitches = Hitches::default();
             // What the longest wait noted while the hitch in hand stands is
             // for, and its milliseconds: as it was when the hitch was said,
@@ -399,6 +503,7 @@ pub(crate) fn start() {
                         hitches.ends(cause, waited, since.elapsed().as_millis() as u64);
                     }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    placed = false;
                     continue;
                 }
                 let stood_ms = since.elapsed().as_millis() as u64;
@@ -413,9 +518,16 @@ pub(crate) fn start() {
                     }
                 }
                 let s = since.elapsed().as_secs();
+                if !placed && s >= THREADS_AFTER_S.min(after_s()) && s < after_s() {
+                    placed = true;
+                    say_threads(&format!("no frame begun for {s} s (frame {frame})"));
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
+                    if said == 1 {
+                        say_threads(&format!("no frame begun for {s} s (frame {frame})"));
+                    }
                     if said == 2 {
                         stacks("still no frame");
                     }
@@ -423,6 +535,123 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// The seconds without a new frame after which every thread's place is said
+/// ([`say_threads`]), and once more with the stall's own report at
+/// `LARP_STALL_S`: the title's watchdog ends a run 30 s after its last
+/// frame, before the stacks of the stall's second report (60 s) ever came
+/// out (one run: 20 s with no frame, no wait of ours noted, and the kill).
+const THREADS_AFTER_S: u64 = 5;
+
+/// The times in a run that [`say_threads`] says its lines: a title that
+/// loads for long stretches without a frame is not a stall each time.
+const THREADS_SAID: u32 = 8;
+
+/// Whether every thread's place is said during a stall
+/// (`LARP_STALL_THREADS`, on unless `0` or `off`).
+fn threads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| threads_wanted(std::env::var("LARP_STALL_THREADS").ok().as_deref()))
+}
+
+/// `LARP_STALL_THREADS`'s value: on unless `0` or `off`.
+fn threads_wanted(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off"))
+}
+
+/// What reads where every other thread is (`larp_loader::threads_now`,
+/// [`threads_with`]): id, name, innermost frames as `module+rva`.
+type ThreadsNow = fn(usize) -> Vec<(u32, String, Vec<String>)>;
+static THREADS: std::sync::OnceLock<ThreadsNow> = std::sync::OnceLock::new();
+
+/// Keeps `read` for [`say_threads`].
+pub(crate) fn threads_with(read: ThreadsNow) {
+    let _ = THREADS.set(read);
+}
+
+/// What other parts say of themselves during a stall, a line each
+/// ([`note_with`]). They must not wait for a lock: a stalled thread may
+/// hold it.
+static NOTES: std::sync::Mutex<Vec<fn() -> String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps `note` for the stall's reports.
+pub(crate) fn note_with(note: fn() -> String) {
+    NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(note);
+}
+
+/// The frames of a thread's stack that are said.
+const FRAMES_SAID: usize = 20;
+
+/// One thread's line of [`say_threads`]: what it is to the frame (`roles`,
+/// bits of `crate::framecosts::Role`), the wait or place it noted, and its
+/// stack from the innermost frame out.
+fn thread_line(id: u32, name: &str, roles: u32, noted: Option<(Doing, u64, u64)>, frames: &[String]) -> String {
+    let mut line = format!("thread {id} \"{name}\"");
+    let roles: Vec<&str> = [(1, "update"), (2, "render"), (4, "presenting")]
+        .iter()
+        .filter(|(bit, _)| roles & bit != 0)
+        .map(|&(_, role)| role)
+        .collect();
+    if !roles.is_empty() {
+        line += &format!(" (the title's {})", roles.join(", "));
+    }
+    match noted {
+        Some((what, arg, ms)) => line += &format!(": {what:?} at {arg:#x} for {ms} ms"),
+        None => line += ": nothing noted",
+    }
+    if frames.is_empty() {
+        line += "; stack not read";
+    } else {
+        line += &format!("; at {}", frames.join(" < "));
+    }
+    line
+}
+
+/// Says where every thread of the process is, under `why`: for each, what
+/// it noted in its slot (idle ones too) and its innermost frames as
+/// `module+rva`, so that a stall with no wait of ours noted still names
+/// the call each title thread is in, ours, the host's or its own. Only
+/// during a stall, [`THREADS_SAID`] times a run at most.
+fn say_threads(why: &str) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if !threads_on() {
+        return;
+    }
+    let Some(read) = THREADS.get() else { return };
+    if SAID.fetch_add(1, Relaxed) >= THREADS_SAID {
+        return;
+    }
+    let now = now_ms();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let noted = |id: u32| {
+        SLOT[..taken].iter().find(|s| s.thread.load(Relaxed) == id).and_then(|s| {
+            match Doing::from(s.what.load(Relaxed)) {
+                Doing::Nothing => None,
+                what => Some((what, s.arg.load(Relaxed), now.saturating_sub(s.since.load(Relaxed)))),
+            }
+        })
+    };
+    let mut lines = vec![format!("stall: {why}; {}; where every thread is:", crate::host::submitting_now())];
+    let notes: Vec<fn() -> String> = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    lines.extend(notes.iter().map(|note| format!("  stall: {}", note())));
+    let threads = read(FRAMES_SAID);
+    lines.extend(threads.iter().map(|(id, name, frames)| {
+        format!("  stall: {}", thread_line(*id, name, crate::framecosts::roles_of(*id), noted(*id), frames))
+    }));
+    if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
+        use std::io::Write;
+        if let Ok(mut file) =
+            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
+        {
+            for line in &lines {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    for line in &lines {
+        tracing::warn!("{line}");
+    }
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,

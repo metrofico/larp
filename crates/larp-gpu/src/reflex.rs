@@ -391,6 +391,7 @@ pub fn tick_begin() {
     if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
+        let _noted = crate::stall::doing(crate::stall::Doing::ReflexSleep, 0);
         let refused = if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
         } else {

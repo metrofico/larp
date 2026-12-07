@@ -462,6 +462,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        larp_gpu::pipeline::note_at_stall(stall_note);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -478,6 +479,39 @@ impl Scheduler {
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
+}
+
+/// The storage queues' line of a stall's report (`larp_gpu`'s stall
+/// observer): the title polls its status entries and never waits in a call
+/// of ours, so a read that never ends looks like the title's own wait.
+/// Without waiting for the lock: a stalled thread may hold it.
+fn stall_note() -> String {
+    let Some(scheduler) = scheduler() else {
+        return "storage: no scheduler".to_owned();
+    };
+    match scheduler.lanes.try_lock() {
+        Ok(lanes) => stall_text(&lanes),
+        Err(std::sync::TryLockError::Poisoned(lanes)) => stall_text(&lanes.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => "storage: the queues' lock is held".to_owned(),
+    }
+}
+
+/// [`stall_note`]'s text for `lanes`.
+fn stall_text(lanes: &Lanes) -> String {
+    let sum = |of: fn(&Lane) -> usize| lanes.lanes.values().map(of).sum::<usize>();
+    format!(
+        "storage: {} queues; commands not submitted {}, reads waiting for a worker {}, reads running {}, status entries \
+         not written {}, failures not reported {}; staging in use {} of {} bytes{}",
+        lanes.lanes.len(),
+        sum(|l| l.unsubmitted.len()),
+        sum(|l| l.reads.len()),
+        sum(|l| l.running.len()),
+        sum(|l| l.statuses.len()),
+        sum(|l| l.failures.len()),
+        lanes.staged,
+        lanes.staging,
+        if lanes.starved { ", a start waits for staging room" } else { "" },
+    )
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -678,6 +712,7 @@ fn close_lane(id: u64) {
     for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        let _noted = larp_gpu::pipeline::storage_wait(id);
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -854,6 +889,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        let _noted = larp_gpu::pipeline::storage_wait(id);
         lanes = scheduler
             .finished
             .wait(lanes)

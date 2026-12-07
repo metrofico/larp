@@ -1391,6 +1391,7 @@ impl Presenting {
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let called = Instant::now();
+        let _noted = crate::stall::doing(crate::stall::Doing::SwapPresent, 1);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         crate::framecosts::swap_present(called.elapsed());
@@ -1968,7 +1969,10 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let noted = crate::stall::doing(crate::stall::Doing::PresentLock, 0);
     let mut presenting = held(&PRESENTING);
+    drop(noted);
+    let _noted = crate::stall::doing(crate::stall::Doing::Generation, u64::from(target.1));
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {

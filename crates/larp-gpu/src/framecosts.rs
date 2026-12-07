@@ -272,6 +272,13 @@ pub(crate) fn role(role: Role) {
     });
 }
 
+/// What thread `thread` is to the frame, as bits of [`Role`] (0: nothing
+/// known, or it has no slot): for the stall's report of where threads are.
+pub(crate) fn roles_of(thread: u32) -> u32 {
+    let highest = (HIGHEST.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..highest].iter().find(|s| s.thread.load(Relaxed) == thread).map_or(0, |s| s.roles.load(Relaxed))
+}
+
 /// What is summed a few times a frame by whichever thread does it, and
 /// taken at each present.
 #[derive(Clone, Copy)]

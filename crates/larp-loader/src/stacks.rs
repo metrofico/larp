@@ -66,10 +66,8 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
+/// The ids of the process's threads other than this one.
+fn other_threads() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -78,10 +76,10 @@ pub fn dump_stacks() {
             CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
         )
     };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
     let mut ids = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ids;
+    }
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<THREADENTRY32>() as u32;
@@ -96,6 +94,44 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// Where every other thread of the process is now: its id, its name, and
+/// its innermost frames as `module+rva` (`most` of them at most), innermost
+/// first. As [`dump_stacks`] reads them: a thread is suspended only while
+/// its context and its stack are copied by the system into memory made
+/// beforehand; no lock is taken and nothing is allocated or printed while
+/// one is suspended, so a thread stopped while it holds the heap's, the
+/// loader's or the log's lock cannot stop the caller.
+pub fn threads_now(most: usize) -> Vec<(u32, String, Vec<String>)> {
+    let mut threads = Vec::new();
+    for id in other_threads() {
+        // SAFETY: opens a thread of our own process.
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                id,
+            )
+        };
+        if thread.is_null() {
+            continue;
+        }
+        let (frames, _) = frames_of(thread);
+        let frames = frames.into_iter().take(most).map(|pc| locate(pc as usize)).collect();
+        threads.push((id, name_of(thread), frames));
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+    }
+    threads
+}
+
+/// Prints every other thread's stack to stderr. Each thread is suspended
+/// only while its context is read and unwound into a buffer allocated
+/// beforehand (it may hold the heap lock).
+pub fn dump_stacks() {
+    let ids = other_threads();
     eprintln!("larp: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
@@ -222,5 +258,39 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A thread parked in a wait of this test's is in [`super::threads_now`]
+    /// by its name, with frames read, one of them in this executable (the
+    /// wait's callers) and the innermost outside it (the system's wait).
+    #[test]
+    fn a_parked_thread_is_named_with_its_frames() {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (ready, is_ready) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("parked for threads_now".into())
+            .spawn(move || {
+                ready.send(()).unwrap();
+                let _ = parked.recv();
+            })
+            .unwrap();
+        is_ready.recv().unwrap();
+        // Until it is inside the wait.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let threads = super::threads_now(40);
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+        let (_, _, frames) = threads
+            .iter()
+            .find(|(_, name, _)| name == "parked for threads_now")
+            .unwrap_or_else(|| panic!("the parked thread is not among {threads:?}"));
+        assert!(frames.len() >= 3, "frames read: {frames:?}");
+        assert!(!frames[0].to_lowercase().starts_with(&exe), "the innermost frame is the system's: {frames:?}");
+        assert!(frames.iter().any(|f| f.to_lowercase().starts_with(&exe)), "a frame of this executable: {frames:?}");
     }
 }

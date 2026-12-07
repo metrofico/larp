@@ -154,6 +154,7 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     crate::framecosts::add(crate::framecosts::Once::EventSleepUs, wait.min(limit).as_micros() as u64);
+    let noted = crate::stall::doing(crate::stall::Doing::FrameWait, u64::from(kind));
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -162,6 +163,7 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    drop(noted);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};

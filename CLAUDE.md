@@ -86,11 +86,24 @@ Prohibido:
   `tools/check-windows.sh clippy -p larp-gpu`). Se ejecuta antes de cada
   push. Las pruebas que ejecutan shaders en la GPU o en WARP son solo de
   Windows.
-- Windows se compila y se prueba en GitHub (`.github/workflows/build.yml`):
-  cada push a `main` cuesta unos 8 minutos, así que se empuja al cerrar un
-  bloque, no por cada cambio. Las máquinas de GitHub no tienen GPU; las
-  pruebas con shaders usan el WARP del paquete Microsoft.Direct3D.WARP
-  (`LARP_WARP_DLL`, ruta completa a su `d3d10warp.dll`).
+- Windows y Linux se compilan y se prueban en los dos PCs del usuario, por
+  sus sesiones remotas; **GitHub Actions no se usa** (está desactivado en
+  el fork: no lanzar, reactivar ni esperar ejecuciones). El archivo
+  `.github/workflows/build.yml` se conserva como la lista de pruebas y el
+  entorno de cada una.
+  - Windows, sesión «LarpWindow», clon `C:\Users\joy\CodeProject\larp`:
+    `cargo build --release -p larp`, `cargo test --workspace --no-fail-fast`
+    y las pruebas del dispositivo de la capa (las del paso «Tests on the
+    layer's host device» del workflow, de una en una, con su entorno) en
+    la tarjeta real.
+  - Linux, sesión «LinuxLarp», clon `/home/joy/GTA6/Larp`:
+    `./linux/build.sh` y `./linux/run.sh --dry-run`.
+  - Las pruebas con shaders corren ahí en tarjetas reales; `LARP_WARP_DLL`
+    (ruta completa al `d3d10warp.dll` del paquete Microsoft.Direct3D.WARP)
+    solo hace falta en una máquina sin GPU.
+  - Se empuja al cerrar un bloque, con `tools/check-windows.sh` y las
+    pruebas de Linux pasadas antes: el usuario compila `main` en los dos
+    PCs.
 - Ponerse al día con upstream: `tools/sync-upstream.sh` (bash; no cambia el
   árbol de trabajo ni mezcla nada). Trae `upstream` y dice cuántos commits
   va `main` por detrás, qué etiquetas faltan, si la actualización obliga a
