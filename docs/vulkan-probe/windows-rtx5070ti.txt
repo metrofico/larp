@@ -1,0 +1,718 @@
+D3D12 runtime: asking Windows for SDK version 616 (no D3D12\D3D12Core.dll beside larp.exe)
+larp vulkan-probe 0.1.0
+system: Windows (vulkan-1.dll is the system's loader, over the vendor's driver)
+D3D12 device: made first, on the default adapter, and kept while the Vulkan devices are made
+  vkd3d-proton interface ID3D12DeviceExt (GetVulkanHandles): no
+  vkd3d-proton interface ID3D12DXVKInteropDevice (GetVulkanHandles, GetVulkanResourceInfo, LockCommandQueue): no
+  vkd3d-proton interface ID3D12DXVKInteropDevice1 (BeginVkCommandBufferInterop): no
+  vkd3d-proton interface ID3D12DXVKInteropDevice2 (LockVulkanQueue): no
+  vkd3d-proton interface ID3D12DXVKInteropDevice3 (GetVulkanHeapInfo): no
+Vulkan loader: instance version 1.4.357
+instance extensions (20 in all):
+  VK_KHR_surface yes
+  VK_KHR_win32_surface yes
+  VK_KHR_get_surface_capabilities2 yes
+  VK_EXT_surface_maintenance1 yes
+  VK_EXT_swapchain_colorspace yes
+  VK_EXT_debug_utils yes
+instance: made for Vulkan 1.3 with the extensions above that are there
+physical devices: 2
+
+device 0: NVIDIA GeForce RTX 5070 Ti Laptop GPU (vendor 0x10de, device 0x2f58, DISCRETE_GPU)
+  Vulkan 1.4.357 (driver version 0x9b4bc000)
+  driver: NVIDIA_PROPRIETARY "NVIDIA" "621.47", conformance 1.4.3.3
+  device extensions (295 in all; * = the probe's device is made with it):
+    VK_KHR_swapchain* yes (the swap chain)
+    VK_EXT_swapchain_maintenance1 yes (the swap chain: present modes changed without making it anew)
+    VK_EXT_hdr_metadata yes (HDR output)
+    VK_KHR_present_id yes (frame pacing)
+    VK_KHR_present_wait yes (frame pacing)
+    VK_EXT_descriptor_buffer* yes (descriptor heaps as memory the layer writes)
+    VK_EXT_mutable_descriptor_type* yes (one heap slot for any view type)
+    VK_KHR_push_descriptor* yes (root descriptors)
+    VK_EXT_robustness2* yes (null descriptors)
+    VK_KHR_acceleration_structure* yes (ray tracing structures)
+    VK_KHR_deferred_host_operations* yes (required by VK_KHR_acceleration_structure)
+    VK_KHR_ray_query* yes (inline ray queries)
+    VK_KHR_ray_tracing_maintenance1 yes (ray tracing: sizes and copies)
+    VK_EXT_mesh_shader* yes (mesh shaders)
+    VK_KHR_fragment_shading_rate* yes (variable rate shading)
+    VK_EXT_depth_clip_enable* yes (DepthClipEnable)
+    VK_EXT_depth_bias_control yes (depth bias as D3D12 scales it)
+    VK_EXT_custom_border_color* yes (sampler border colours)
+    VK_EXT_conservative_rasterization* yes (conservative rasterization)
+    VK_EXT_sample_locations yes (programmable sample positions)
+    VK_EXT_shader_stencil_export no (stencil reference written by a pixel shader)
+    VK_EXT_extended_dynamic_state yes (fewer pipelines by state (core in 1.3))
+    VK_EXT_extended_dynamic_state2 yes (fewer pipelines by state)
+    VK_EXT_extended_dynamic_state3 yes (fewer pipelines by state)
+    VK_EXT_vertex_input_dynamic_state yes (fewer pipelines by vertex layout)
+    VK_EXT_graphics_pipeline_library* yes (pipelines linked from parts compiled ahead)
+    VK_EXT_shader_object yes (shaders compiled without pipelines)
+    VK_KHR_maintenance5* yes (pipelines from SPIR-V with no shader module; required by pipeline binaries)
+    VK_KHR_maintenance6 yes (binding calls)
+    VK_KHR_pipeline_binary* yes (pipeline blobs kept by the layer (GetCachedBlob))
+    VK_EXT_pipeline_creation_cache_control yes (asking whether a pipeline would compile (core in 1.3))
+    VK_EXT_shader_module_identifier yes (pipelines from a cache with no SPIR-V)
+    VK_EXT_memory_budget* yes (the card memory budget (QueryVideoMemoryInfo))
+    VK_EXT_memory_priority yes (memory priorities)
+    VK_EXT_pageable_device_local_memory yes (memory priorities)
+    VK_EXT_external_memory_host* yes (card buffers over the title's own memory)
+    VK_KHR_external_memory_win32* yes (textures shared with a D3D12 device)
+    VK_KHR_external_semaphore_win32* yes (fences shared with a D3D12 device)
+    VK_KHR_win32_keyed_mutex yes (textures shared with a D3D12 device)
+    VK_KHR_calibrated_timestamps yes (the card's clock against the processor's)
+    VK_EXT_calibrated_timestamps yes (the card's clock against the processor's)
+    VK_KHR_shader_maximal_reconvergence yes (wave operations after branches as HLSL has them)
+    VK_KHR_shader_quad_control yes (quad derivatives)
+    VK_KHR_shader_subgroup_rotate yes (wave operations)
+    VK_EXT_shader_image_atomic_int64 yes (64-bit image atomics)
+    VK_EXT_fragment_shader_interlock yes (rasterizer ordered views)
+    VK_KHR_draw_indirect_count yes (ExecuteIndirect with a count buffer (core in 1.2))
+    VK_EXT_device_generated_commands yes (ExecuteIndirect with state in its arguments)
+    VK_EXT_multi_draw yes (many draws in one call)
+    VK_EXT_device_fault yes (what a lost device was doing)
+    VK_EXT_device_address_binding_report yes (what a lost device was doing)
+    VK_KHR_unified_image_layouts yes (textures with no layout changes)
+    VK_EXT_attachment_feedback_loop_layout yes (a target read while drawn to)
+    VK_KHR_video_decode_queue yes (video)
+    VK_NV_low_latency2 yes (Reflex)
+    VK_AMD_anti_lag no (Anti-Lag)
+    VK_NVX_binary_import yes (DLSS)
+    VK_NVX_image_view_handle yes (DLSS)
+    VK_NV_optical_flow yes (DLSS frame generation)
+    features, Vulkan 1.0:
+      robust_buffer_access yes
+      full_draw_index_uint32 yes
+      image_cube_array yes
+      independent_blend yes
+      geometry_shader yes
+      tessellation_shader yes
+      sample_rate_shading yes
+      dual_src_blend yes
+      logic_op yes
+      multi_draw_indirect yes
+      draw_indirect_first_instance yes
+      depth_clamp yes
+      depth_bias_clamp yes
+      fill_mode_non_solid yes
+      depth_bounds yes
+      wide_lines yes
+      multi_viewport yes
+      sampler_anisotropy yes
+      texture_compression_bc yes
+      occlusion_query_precise yes
+      pipeline_statistics_query yes
+      vertex_pipeline_stores_and_atomics yes
+      fragment_stores_and_atomics yes
+      shader_image_gather_extended yes
+      shader_storage_image_extended_formats yes
+      shader_storage_image_multisample yes
+      shader_storage_image_read_without_format yes
+      shader_storage_image_write_without_format yes
+      shader_uniform_buffer_array_dynamic_indexing yes
+      shader_sampled_image_array_dynamic_indexing yes
+      shader_storage_buffer_array_dynamic_indexing yes
+      shader_storage_image_array_dynamic_indexing yes
+      shader_clip_distance yes
+      shader_cull_distance yes
+      shader_float64 yes
+      shader_int64 yes
+      shader_int16 yes
+      shader_resource_min_lod yes
+      sparse_binding yes
+      sparse_residency_buffer yes
+      sparse_residency_image2_d yes
+      sparse_residency_image3_d yes
+      sparse_residency_aliased yes
+      variable_multisample_rate yes
+    features, Vulkan 1.1:
+      storage_buffer16_bit_access yes
+      multiview yes
+      variable_pointers yes
+      shader_draw_parameters yes
+    features, Vulkan 1.2:
+      sampler_mirror_clamp_to_edge yes
+      draw_indirect_count yes
+      storage_buffer8_bit_access yes
+      shader_float16 yes
+      shader_int8 yes
+      descriptor_indexing yes
+      shader_sampled_image_array_non_uniform_indexing yes
+      shader_storage_buffer_array_non_uniform_indexing yes
+      shader_storage_image_array_non_uniform_indexing yes
+      shader_uniform_texel_buffer_array_non_uniform_indexing yes
+      shader_storage_texel_buffer_array_non_uniform_indexing yes
+      descriptor_binding_sampled_image_update_after_bind yes
+      descriptor_binding_storage_image_update_after_bind yes
+      descriptor_binding_storage_buffer_update_after_bind yes
+      descriptor_binding_uniform_buffer_update_after_bind yes
+      descriptor_binding_uniform_texel_buffer_update_after_bind yes
+      descriptor_binding_storage_texel_buffer_update_after_bind yes
+      descriptor_binding_update_unused_while_pending yes
+      descriptor_binding_partially_bound yes
+      descriptor_binding_variable_descriptor_count yes
+      runtime_descriptor_array yes
+      sampler_filter_minmax yes
+      scalar_block_layout yes
+      imageless_framebuffer yes
+      separate_depth_stencil_layouts yes
+      host_query_reset yes
+      timeline_semaphore yes
+      buffer_device_address yes
+      vulkan_memory_model yes
+      shader_output_viewport_index yes
+      shader_output_layer yes
+      subgroup_broadcast_dynamic_id yes
+    features, Vulkan 1.3:
+      robust_image_access yes
+      inline_uniform_block yes
+      pipeline_creation_cache_control yes
+      private_data yes
+      shader_demote_to_helper_invocation yes
+      shader_terminate_invocation yes
+      subgroup_size_control yes
+      compute_full_subgroups yes
+      synchronization2 yes
+      texture_compression_astc_hdr no
+      shader_zero_initialize_workgroup_memory yes
+      dynamic_rendering yes
+      shader_integer_dot_product yes
+      maintenance4 yes
+    features, VK_EXT_descriptor_buffer:
+      descriptor_buffer yes
+      descriptor_buffer_capture_replay yes
+      descriptor_buffer_image_layout_ignored yes
+      descriptor_buffer_push_descriptors yes
+    features, VK_EXT_mutable_descriptor_type:
+      mutable_descriptor_type yes
+    features, VK_EXT_robustness2:
+      robust_buffer_access2 yes
+      robust_image_access2 yes
+      null_descriptor yes
+    features, VK_KHR_acceleration_structure:
+      acceleration_structure yes
+      acceleration_structure_capture_replay yes
+      acceleration_structure_indirect_build no
+      acceleration_structure_host_commands no
+      descriptor_binding_acceleration_structure_update_after_bind yes
+    features, VK_KHR_ray_query:
+      ray_query yes
+    features, VK_EXT_mesh_shader:
+      task_shader yes
+      mesh_shader yes
+      multiview_mesh_shader yes
+      primitive_fragment_shading_rate_mesh_shader yes
+      mesh_shader_queries yes
+    features, VK_KHR_fragment_shading_rate:
+      pipeline_fragment_shading_rate yes
+      primitive_fragment_shading_rate yes
+      attachment_fragment_shading_rate yes
+    features, VK_EXT_depth_clip_enable:
+      depth_clip_enable yes
+    features, VK_EXT_custom_border_color:
+      custom_border_colors yes
+      custom_border_color_without_format yes
+    features, VK_EXT_graphics_pipeline_library:
+      graphics_pipeline_library yes
+    features, VK_KHR_maintenance5:
+      maintenance5 yes
+    limits:
+      max_image_dimension2_d 32768
+      max_image_dimension3_d 16384
+      max_image_array_layers 2048
+      max_texel_buffer_elements 268435456
+      max_uniform_buffer_range 65536
+      max_storage_buffer_range 4294967295
+      max_push_constants_size 256
+      max_memory_allocation_count 4294967295
+      max_sampler_allocation_count 4000
+      buffer_image_granularity 1024
+      sparse_address_space_size 1099511627776
+      max_bound_descriptor_sets 32
+      max_per_stage_descriptor_samplers 1048576
+      max_per_stage_descriptor_sampled_images 1048576
+      max_per_stage_descriptor_storage_images 1048576
+      max_per_stage_descriptor_storage_buffers 1048576
+      max_per_stage_resources 4294967295
+      max_descriptor_set_samplers 1048576
+      max_descriptor_set_sampled_images 1048576
+      max_descriptor_set_storage_images 1048576
+      max_descriptor_set_storage_buffers 1048576
+      max_vertex_input_attributes 32
+      max_vertex_input_bindings 32
+      max_fragment_output_attachments 8
+      max_compute_work_group_count [2147483647, 65535, 65535]
+      max_compute_work_group_invocations 1024
+      max_compute_shared_memory_size 49152
+      max_draw_indirect_count 4294967295
+      max_sampler_anisotropy 16.0
+      max_viewports 16
+      max_color_attachments 8
+      min_memory_map_alignment 64
+      min_texel_buffer_offset_alignment 16
+      min_uniform_buffer_offset_alignment 64
+      min_storage_buffer_offset_alignment 16
+      optimal_buffer_copy_offset_alignment 1
+      optimal_buffer_copy_row_pitch_alignment 1
+      non_coherent_atom_size 64
+      timestamp_compute_and_graphics 1
+      timestamp_period 1.0
+    sparse properties:
+      residency_standard2_d_block_shape 1
+      residency_standard3_d_block_shape 1
+      residency_aligned_mip_size 0
+      residency_non_resident_strict 1
+    properties, Vulkan 1.1 (waves are subgroups):
+      subgroup_size 32
+      subgroup_supported_stages VERTEX | TESSELLATION_CONTROL | TESSELLATION_EVALUATION | GEOMETRY | FRAGMENT | COMPUTE | RAYGEN_KHR | ANY_HIT_KHR | CLOSEST_HIT_KHR | MISS_KHR | INTERSECTION_KHR | CALLABLE_KHR | TASK_EXT | MESH_EXT
+      subgroup_supported_operations BASIC | VOTE | ARITHMETIC | BALLOT | SHUFFLE | SHUFFLE_RELATIVE | CLUSTERED | QUAD | PARTITIONED_NV | ROTATE_KHR | ROTATE_CLUSTERED_KHR
+      subgroup_quad_operations_in_all_stages 1
+      max_memory_allocation_size 18446744073709551615
+      max_per_set_descriptors 4294967295
+    properties, Vulkan 1.2:
+      max_update_after_bind_descriptors_in_all_pools 4294967295
+      shader_uniform_buffer_array_non_uniform_indexing_native 1
+      shader_sampled_image_array_non_uniform_indexing_native 1
+      robust_buffer_access_update_after_bind 1
+      max_per_stage_descriptor_update_after_bind_samplers 1048576
+      max_per_stage_descriptor_update_after_bind_sampled_images 1048576
+      max_per_stage_descriptor_update_after_bind_storage_images 1048576
+      max_per_stage_descriptor_update_after_bind_storage_buffers 1048576
+      max_per_stage_update_after_bind_resources 4294967295
+      max_descriptor_set_update_after_bind_samplers 1048576
+      max_descriptor_set_update_after_bind_sampled_images 1048576
+      max_descriptor_set_update_after_bind_storage_images 1048576
+      max_descriptor_set_update_after_bind_storage_buffers 1048576
+      max_descriptor_set_update_after_bind_uniform_buffers 1048576
+      max_timeline_semaphore_value_difference 2147483647
+      shader_signed_zero_inf_nan_preserve_float32 1
+      shader_denorm_preserve_float32 0
+      shader_rounding_mode_rte_float32 1
+    properties, Vulkan 1.3:
+      min_subgroup_size 32
+      max_subgroup_size 32
+      max_compute_workgroup_subgroups 32
+      required_subgroup_size_stages VERTEX | TESSELLATION_CONTROL | TESSELLATION_EVALUATION | GEOMETRY | FRAGMENT | COMPUTE | RAYGEN_KHR | ANY_HIT_KHR | CLOSEST_HIT_KHR | MISS_KHR | INTERSECTION_KHR | CALLABLE_KHR | TASK_EXT | MESH_EXT
+      max_inline_uniform_block_size 256
+      max_buffer_size 1099511627776
+    properties, VK_EXT_descriptor_buffer:
+      combined_image_sampler_descriptor_single_array 1
+      bufferless_push_descriptors 1
+      allow_sampler_image_view_post_submit_creation 0
+      descriptor_buffer_offset_alignment 64
+      max_descriptor_buffer_bindings 32
+      max_resource_descriptor_buffer_bindings 32
+      max_sampler_descriptor_buffer_bindings 32
+      sampler_descriptor_size 4
+      sampled_image_descriptor_size 4
+      storage_image_descriptor_size 4
+      uniform_texel_buffer_descriptor_size 16
+      storage_texel_buffer_descriptor_size 16
+      uniform_buffer_descriptor_size 8
+      storage_buffer_descriptor_size 16
+      acceleration_structure_descriptor_size 8
+      max_sampler_descriptor_buffer_range 1099511627776
+      max_resource_descriptor_buffer_range 1099511627776
+      sampler_descriptor_buffer_address_space_size 1099511627776
+      resource_descriptor_buffer_address_space_size 1099511627776
+      descriptor_buffer_address_space_size 1099511627776
+    properties, VK_KHR_acceleration_structure:
+      max_geometry_count 16777215
+      max_instance_count 16777215
+      max_primitive_count 536870911
+      max_descriptor_set_update_after_bind_acceleration_structures 1048576
+      min_acceleration_structure_scratch_offset_alignment 128
+    properties, VK_EXT_mesh_shader:
+      max_task_work_group_total_count 4194304
+      max_task_work_group_invocations 128
+      max_task_payload_size 16384
+      max_mesh_work_group_total_count 4194304
+      max_mesh_work_group_invocations 128
+      max_mesh_output_vertices 256
+      max_mesh_output_primitives 256
+      max_mesh_output_layers 2048
+      max_preferred_mesh_work_group_invocations 32
+      prefers_compact_vertex_output 0
+      prefers_compact_primitive_output 1
+    properties, VK_EXT_external_memory_host:
+      min_imported_host_pointer_alignment 4096
+    depth and packed formats, as an attachment or sampled:
+      D16_UNORM SAMPLED_IMAGE | STORAGE_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      X8_D24_UNORM_PACK32 SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      D24_UNORM_S8_UINT SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      D32_SFLOAT SAMPLED_IMAGE | STORAGE_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      D32_SFLOAT_S8_UINT SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      B5G6R5_UNORM_PACK16 SAMPLED_IMAGE | BLIT_SRC | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      A1R5G5B5_UNORM_PACK16 SAMPLED_IMAGE | COLOR_ATTACHMENT | COLOR_ATTACHMENT_BLEND | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      A4R4G4B4_UNORM_PACK16 SAMPLED_IMAGE | BLIT_SRC | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+    memory heaps:
+      heap 0: 11944 MiB DEVICE_LOCAL, budget 11176 MiB, in use 60 MiB; types: DEVICE_LOCAL; DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+      heap 1: 18347 MiB , budget 17579 MiB, in use 50 MiB; types: ; HOST_VISIBLE | HOST_COHERENT; HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+    queue families:
+      family 0: 16 queue(s), GRAPHICS | COMPUTE | TRANSFER | SPARSE_BINDING, timestamps of 64 bits
+      family 1: 2 queue(s), TRANSFER | SPARSE_BINDING, timestamps of 64 bits
+      family 2: 8 queue(s), COMPUTE | TRANSFER | SPARSE_BINDING, timestamps of 64 bits
+      family 3: 1 queue(s), TRANSFER | SPARSE_BINDING | VIDEO_DECODE_KHR, timestamps of 32 bits
+      family 4: 1 queue(s), TRANSFER | SPARSE_BINDING | VIDEO_ENCODE_KHR, timestamps of 32 bits
+      family 5: 1 queue(s), TRANSFER | SPARSE_BINDING | OPTICAL_FLOW_NV, timestamps of 64 bits
+    device: made with 20 of the extensions above and every feature the card said, a queue of each family
+    binding arrays written while bound (update after bind, partially bound), by type:
+      SAMPLED_IMAGE x 2097152: yes (the most in such a binding: 1073741807)
+      STORAGE_IMAGE x 2097152: yes (the most in such a binding: 1073741807)
+      UNIFORM_TEXEL_BUFFER x 2097152: yes (the most in such a binding: 1073741807)
+      STORAGE_TEXEL_BUFFER x 2097152: yes (the most in such a binding: 1073741807)
+      UNIFORM_BUFFER x 2097152: yes (the most in such a binding: 536870903)
+      STORAGE_BUFFER x 2097152: yes (the most in such a binding: 268435451)
+      SAMPLER x 2048: yes (the most in such a binding: 1073741807)
+      ACCELERATION_STRUCTURE_KHR x 2097152: yes (the most in such a binding: 536870903)
+    timeline semaphore: signalled and waited for, at 1
+
+device 1: Intel(R) Graphics (vendor 0x8086, device 0x7d67, INTEGRATED_GPU)
+  Vulkan 1.4.303 (driver version 0x1959e5)
+  driver: INTEL_PROPRIETARY_WINDOWS "Intel Corporation" "101.6629", conformance 1.4.0.0
+  device extensions (153 in all; * = the probe's device is made with it):
+    VK_KHR_swapchain* yes (the swap chain)
+    VK_EXT_swapchain_maintenance1 no (the swap chain: present modes changed without making it anew)
+    VK_EXT_hdr_metadata yes (HDR output)
+    VK_KHR_present_id no (frame pacing)
+    VK_KHR_present_wait no (frame pacing)
+    VK_EXT_descriptor_buffer* yes (descriptor heaps as memory the layer writes)
+    VK_EXT_mutable_descriptor_type* yes (one heap slot for any view type)
+    VK_KHR_push_descriptor* yes (root descriptors)
+    VK_EXT_robustness2* yes (null descriptors)
+    VK_KHR_acceleration_structure* yes (ray tracing structures)
+    VK_KHR_deferred_host_operations* yes (required by VK_KHR_acceleration_structure)
+    VK_KHR_ray_query* yes (inline ray queries)
+    VK_KHR_ray_tracing_maintenance1 yes (ray tracing: sizes and copies)
+    VK_EXT_mesh_shader* yes (mesh shaders)
+    VK_KHR_fragment_shading_rate* yes (variable rate shading)
+    VK_EXT_depth_clip_enable* yes (DepthClipEnable)
+    VK_EXT_depth_bias_control no (depth bias as D3D12 scales it)
+    VK_EXT_custom_border_color* yes (sampler border colours)
+    VK_EXT_conservative_rasterization* yes (conservative rasterization)
+    VK_EXT_sample_locations yes (programmable sample positions)
+    VK_EXT_shader_stencil_export yes (stencil reference written by a pixel shader)
+    VK_EXT_extended_dynamic_state yes (fewer pipelines by state (core in 1.3))
+    VK_EXT_extended_dynamic_state2 yes (fewer pipelines by state)
+    VK_EXT_extended_dynamic_state3 yes (fewer pipelines by state)
+    VK_EXT_vertex_input_dynamic_state yes (fewer pipelines by vertex layout)
+    VK_EXT_graphics_pipeline_library* yes (pipelines linked from parts compiled ahead)
+    VK_EXT_shader_object no (shaders compiled without pipelines)
+    VK_KHR_maintenance5* yes (pipelines from SPIR-V with no shader module; required by pipeline binaries)
+    VK_KHR_maintenance6 yes (binding calls)
+    VK_KHR_pipeline_binary no (pipeline blobs kept by the layer (GetCachedBlob))
+    VK_EXT_pipeline_creation_cache_control yes (asking whether a pipeline would compile (core in 1.3))
+    VK_EXT_shader_module_identifier yes (pipelines from a cache with no SPIR-V)
+    VK_EXT_memory_budget* yes (the card memory budget (QueryVideoMemoryInfo))
+    VK_EXT_memory_priority yes (memory priorities)
+    VK_EXT_pageable_device_local_memory yes (memory priorities)
+    VK_EXT_external_memory_host* yes (card buffers over the title's own memory)
+    VK_KHR_external_memory_win32* yes (textures shared with a D3D12 device)
+    VK_KHR_external_semaphore_win32* yes (fences shared with a D3D12 device)
+    VK_KHR_win32_keyed_mutex yes (textures shared with a D3D12 device)
+    VK_KHR_calibrated_timestamps yes (the card's clock against the processor's)
+    VK_EXT_calibrated_timestamps yes (the card's clock against the processor's)
+    VK_KHR_shader_maximal_reconvergence yes (wave operations after branches as HLSL has them)
+    VK_KHR_shader_quad_control yes (quad derivatives)
+    VK_KHR_shader_subgroup_rotate yes (wave operations)
+    VK_EXT_shader_image_atomic_int64 no (64-bit image atomics)
+    VK_EXT_fragment_shader_interlock yes (rasterizer ordered views)
+    VK_KHR_draw_indirect_count yes (ExecuteIndirect with a count buffer (core in 1.2))
+    VK_EXT_device_generated_commands no (ExecuteIndirect with state in its arguments)
+    VK_EXT_multi_draw yes (many draws in one call)
+    VK_EXT_device_fault no (what a lost device was doing)
+    VK_EXT_device_address_binding_report yes (what a lost device was doing)
+    VK_KHR_unified_image_layouts no (textures with no layout changes)
+    VK_EXT_attachment_feedback_loop_layout yes (a target read while drawn to)
+    VK_KHR_video_decode_queue yes (video)
+    VK_NV_low_latency2 no (Reflex)
+    VK_AMD_anti_lag no (Anti-Lag)
+    VK_NVX_binary_import no (DLSS)
+    VK_NVX_image_view_handle no (DLSS)
+    VK_NV_optical_flow no (DLSS frame generation)
+    features, Vulkan 1.0:
+      robust_buffer_access yes
+      full_draw_index_uint32 yes
+      image_cube_array yes
+      independent_blend yes
+      geometry_shader yes
+      tessellation_shader yes
+      sample_rate_shading yes
+      dual_src_blend yes
+      logic_op yes
+      multi_draw_indirect yes
+      draw_indirect_first_instance yes
+      depth_clamp yes
+      depth_bias_clamp yes
+      fill_mode_non_solid yes
+      depth_bounds yes
+      wide_lines yes
+      multi_viewport yes
+      sampler_anisotropy yes
+      texture_compression_bc yes
+      occlusion_query_precise yes
+      pipeline_statistics_query yes
+      vertex_pipeline_stores_and_atomics yes
+      fragment_stores_and_atomics yes
+      shader_image_gather_extended yes
+      shader_storage_image_extended_formats yes
+      shader_storage_image_multisample no
+      shader_storage_image_read_without_format yes
+      shader_storage_image_write_without_format yes
+      shader_uniform_buffer_array_dynamic_indexing yes
+      shader_sampled_image_array_dynamic_indexing yes
+      shader_storage_buffer_array_dynamic_indexing yes
+      shader_storage_image_array_dynamic_indexing yes
+      shader_clip_distance yes
+      shader_cull_distance yes
+      shader_float64 no
+      shader_int64 yes
+      shader_int16 yes
+      shader_resource_min_lod no
+      sparse_binding yes
+      sparse_residency_buffer yes
+      sparse_residency_image2_d yes
+      sparse_residency_image3_d yes
+      sparse_residency_aliased yes
+      variable_multisample_rate yes
+    features, Vulkan 1.1:
+      storage_buffer16_bit_access yes
+      multiview yes
+      variable_pointers yes
+      shader_draw_parameters yes
+    features, Vulkan 1.2:
+      sampler_mirror_clamp_to_edge yes
+      draw_indirect_count yes
+      storage_buffer8_bit_access yes
+      shader_float16 yes
+      shader_int8 yes
+      descriptor_indexing yes
+      shader_sampled_image_array_non_uniform_indexing yes
+      shader_storage_buffer_array_non_uniform_indexing yes
+      shader_storage_image_array_non_uniform_indexing yes
+      shader_uniform_texel_buffer_array_non_uniform_indexing yes
+      shader_storage_texel_buffer_array_non_uniform_indexing yes
+      descriptor_binding_sampled_image_update_after_bind yes
+      descriptor_binding_storage_image_update_after_bind yes
+      descriptor_binding_storage_buffer_update_after_bind yes
+      descriptor_binding_uniform_buffer_update_after_bind yes
+      descriptor_binding_uniform_texel_buffer_update_after_bind yes
+      descriptor_binding_storage_texel_buffer_update_after_bind yes
+      descriptor_binding_update_unused_while_pending yes
+      descriptor_binding_partially_bound yes
+      descriptor_binding_variable_descriptor_count yes
+      runtime_descriptor_array yes
+      sampler_filter_minmax yes
+      scalar_block_layout yes
+      imageless_framebuffer yes
+      separate_depth_stencil_layouts yes
+      host_query_reset yes
+      timeline_semaphore yes
+      buffer_device_address yes
+      vulkan_memory_model yes
+      shader_output_viewport_index yes
+      shader_output_layer yes
+      subgroup_broadcast_dynamic_id yes
+    features, Vulkan 1.3:
+      robust_image_access yes
+      inline_uniform_block yes
+      pipeline_creation_cache_control yes
+      private_data yes
+      shader_demote_to_helper_invocation yes
+      shader_terminate_invocation yes
+      subgroup_size_control yes
+      compute_full_subgroups yes
+      synchronization2 yes
+      texture_compression_astc_hdr no
+      shader_zero_initialize_workgroup_memory yes
+      dynamic_rendering yes
+      shader_integer_dot_product yes
+      maintenance4 yes
+    features, VK_EXT_descriptor_buffer:
+      descriptor_buffer yes
+      descriptor_buffer_capture_replay yes
+      descriptor_buffer_image_layout_ignored no
+      descriptor_buffer_push_descriptors yes
+    features, VK_EXT_mutable_descriptor_type:
+      mutable_descriptor_type yes
+    features, VK_EXT_robustness2:
+      robust_buffer_access2 yes
+      robust_image_access2 yes
+      null_descriptor yes
+    features, VK_KHR_acceleration_structure:
+      acceleration_structure yes
+      acceleration_structure_capture_replay yes
+      acceleration_structure_indirect_build yes
+      acceleration_structure_host_commands yes
+      descriptor_binding_acceleration_structure_update_after_bind yes
+    features, VK_KHR_ray_query:
+      ray_query yes
+    features, VK_EXT_mesh_shader:
+      task_shader yes
+      mesh_shader yes
+      multiview_mesh_shader no
+      primitive_fragment_shading_rate_mesh_shader yes
+      mesh_shader_queries yes
+    features, VK_KHR_fragment_shading_rate:
+      pipeline_fragment_shading_rate yes
+      primitive_fragment_shading_rate yes
+      attachment_fragment_shading_rate yes
+    features, VK_EXT_depth_clip_enable:
+      depth_clip_enable yes
+    features, VK_EXT_custom_border_color:
+      custom_border_colors yes
+      custom_border_color_without_format yes
+    features, VK_EXT_graphics_pipeline_library:
+      graphics_pipeline_library yes
+    features, VK_KHR_maintenance5:
+      maintenance5 yes
+    limits:
+      max_image_dimension2_d 16384
+      max_image_dimension3_d 2048
+      max_image_array_layers 2048
+      max_texel_buffer_elements 134217728
+      max_uniform_buffer_range 134217724
+      max_storage_buffer_range 1073741820
+      max_push_constants_size 256
+      max_memory_allocation_count 4729840
+      max_sampler_allocation_count 4000
+      buffer_image_granularity 1
+      sparse_address_space_size 17592186044416
+      max_bound_descriptor_sets 32
+      max_per_stage_descriptor_samplers 33554432
+      max_per_stage_descriptor_sampled_images 33554432
+      max_per_stage_descriptor_storage_images 33554432
+      max_per_stage_descriptor_storage_buffers 33554432
+      max_per_stage_resources 33554432
+      max_descriptor_set_samplers 33554432
+      max_descriptor_set_sampled_images 33554432
+      max_descriptor_set_storage_images 33554432
+      max_descriptor_set_storage_buffers 33554432
+      max_vertex_input_attributes 32
+      max_vertex_input_bindings 32
+      max_fragment_output_attachments 8
+      max_compute_work_group_count [65536, 65536, 65536]
+      max_compute_work_group_invocations 1024
+      max_compute_shared_memory_size 32768
+      max_draw_indirect_count 4294967295
+      max_sampler_anisotropy 16.0
+      max_viewports 16
+      max_color_attachments 8
+      min_memory_map_alignment 64
+      min_texel_buffer_offset_alignment 64
+      min_uniform_buffer_offset_alignment 64
+      min_storage_buffer_offset_alignment 64
+      optimal_buffer_copy_offset_alignment 64
+      optimal_buffer_copy_row_pitch_alignment 64
+      non_coherent_atom_size 1
+      timestamp_compute_and_graphics 1
+      timestamp_period 52.083332
+    sparse properties:
+      residency_standard2_d_block_shape 1
+      residency_standard3_d_block_shape 1
+      residency_aligned_mip_size 0
+      residency_non_resident_strict 1
+    properties, Vulkan 1.1 (waves are subgroups):
+      subgroup_size 32
+      subgroup_supported_stages VERTEX | TESSELLATION_CONTROL | TESSELLATION_EVALUATION | GEOMETRY | FRAGMENT | COMPUTE | RAYGEN_KHR | ANY_HIT_KHR | CLOSEST_HIT_KHR | MISS_KHR | INTERSECTION_KHR | CALLABLE_KHR | TASK_EXT | MESH_EXT | SUBPASS_SHADING_HUAWEI
+      subgroup_supported_operations BASIC | VOTE | ARITHMETIC | BALLOT | SHUFFLE | SHUFFLE_RELATIVE | CLUSTERED | QUAD | ROTATE_KHR | ROTATE_CLUSTERED_KHR
+      subgroup_quad_operations_in_all_stages 1
+      max_memory_allocation_size 4294901760
+      max_per_set_descriptors 33554432
+    properties, Vulkan 1.2:
+      max_update_after_bind_descriptors_in_all_pools 33554432
+      shader_uniform_buffer_array_non_uniform_indexing_native 0
+      shader_sampled_image_array_non_uniform_indexing_native 0
+      robust_buffer_access_update_after_bind 1
+      max_per_stage_descriptor_update_after_bind_samplers 33554432
+      max_per_stage_descriptor_update_after_bind_sampled_images 33554432
+      max_per_stage_descriptor_update_after_bind_storage_images 33554432
+      max_per_stage_descriptor_update_after_bind_storage_buffers 33554432
+      max_per_stage_update_after_bind_resources 33554432
+      max_descriptor_set_update_after_bind_samplers 33554432
+      max_descriptor_set_update_after_bind_sampled_images 33554432
+      max_descriptor_set_update_after_bind_storage_images 33554432
+      max_descriptor_set_update_after_bind_storage_buffers 33554432
+      max_descriptor_set_update_after_bind_uniform_buffers 33554432
+      max_timeline_semaphore_value_difference 18446744073709551615
+      shader_signed_zero_inf_nan_preserve_float32 1
+      shader_denorm_preserve_float32 1
+      shader_rounding_mode_rte_float32 1
+    properties, Vulkan 1.3:
+      min_subgroup_size 8
+      max_subgroup_size 32
+      max_compute_workgroup_subgroups 64
+      required_subgroup_size_stages COMPUTE | TASK_EXT | MESH_EXT
+      max_inline_uniform_block_size 256
+      max_buffer_size 4294967296
+    properties, VK_EXT_descriptor_buffer:
+      combined_image_sampler_descriptor_single_array 0
+      bufferless_push_descriptors 0
+      allow_sampler_image_view_post_submit_creation 1
+      descriptor_buffer_offset_alignment 64
+      max_descriptor_buffer_bindings 32
+      max_resource_descriptor_buffer_bindings 32
+      max_sampler_descriptor_buffer_bindings 32
+      sampler_descriptor_size 32
+      sampled_image_descriptor_size 64
+      storage_image_descriptor_size 64
+      uniform_texel_buffer_descriptor_size 64
+      storage_texel_buffer_descriptor_size 64
+      uniform_buffer_descriptor_size 64
+      storage_buffer_descriptor_size 64
+      acceleration_structure_descriptor_size 8
+      max_sampler_descriptor_buffer_range 1073741824
+      max_resource_descriptor_buffer_range 1073741824
+      sampler_descriptor_buffer_address_space_size 1073741824
+      resource_descriptor_buffer_address_space_size 1073741824
+      descriptor_buffer_address_space_size 1073741824
+    properties, VK_KHR_acceleration_structure:
+      max_geometry_count 16777215
+      max_instance_count 16777215
+      max_primitive_count 536870911
+      max_descriptor_set_update_after_bind_acceleration_structures 16
+      min_acceleration_structure_scratch_offset_alignment 128
+    properties, VK_EXT_mesh_shader:
+      max_task_work_group_total_count 4194304
+      max_task_work_group_invocations 1024
+      max_task_payload_size 65504
+      max_mesh_work_group_total_count 4194304
+      max_mesh_work_group_invocations 1024
+      max_mesh_output_vertices 1024
+      max_mesh_output_primitives 1024
+      max_mesh_output_layers 2048
+      max_preferred_mesh_work_group_invocations 16
+      prefers_compact_vertex_output 0
+      prefers_compact_primitive_output 0
+    properties, VK_EXT_external_memory_host:
+      min_imported_host_pointer_alignment 4096
+    depth and packed formats, as an attachment or sampled:
+      D16_UNORM SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      X8_D24_UNORM_PACK32 SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      D24_UNORM_S8_UINT SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      D32_SFLOAT SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      D32_SFLOAT_S8_UINT SAMPLED_IMAGE | DEPTH_STENCIL_ATTACHMENT | BLIT_SRC | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX
+      B5G6R5_UNORM_PACK16 SAMPLED_IMAGE | STORAGE_IMAGE | COLOR_ATTACHMENT | COLOR_ATTACHMENT_BLEND | BLIT_SRC | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX | 10000000000000000000000000000000
+      A1R5G5B5_UNORM_PACK16 SAMPLED_IMAGE | STORAGE_IMAGE | COLOR_ATTACHMENT | COLOR_ATTACHMENT_BLEND | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX | 10000000000000000000000000000000
+      A4R4G4B4_UNORM_PACK16 SAMPLED_IMAGE | STORAGE_IMAGE | COLOR_ATTACHMENT | COLOR_ATTACHMENT_BLEND | BLIT_SRC | BLIT_DST | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC | TRANSFER_DST | SAMPLED_IMAGE_FILTER_MINMAX | 10000000000000000000000000000000
+    memory heaps:
+      heap 0: 18347 MiB DEVICE_LOCAL, budget 17579 MiB, in use 0 MiB; types: DEVICE_LOCAL; DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT; DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+    queue families:
+      family 0: 1 queue(s), GRAPHICS | COMPUTE | TRANSFER | SPARSE_BINDING, timestamps of 36 bits
+      family 1: 1 queue(s), COMPUTE, timestamps of 36 bits
+      family 2: 1 queue(s), TRANSFER | SPARSE_BINDING, timestamps of 36 bits
+      family 3: 2 queue(s), VIDEO_DECODE_KHR, timestamps of 36 bits
+    device: made with 19 of the extensions above and every feature the card said, a queue of each family
+    binding arrays written while bound (update after bind, partially bound), by type:
+      SAMPLED_IMAGE x 2097152: yes (the most in such a binding: 33554432)
+      STORAGE_IMAGE x 2097152: yes (the most in such a binding: 33554432)
+      UNIFORM_TEXEL_BUFFER x 2097152: yes (the most in such a binding: 33554432)
+      STORAGE_TEXEL_BUFFER x 2097152: yes (the most in such a binding: 33554432)
+      UNIFORM_BUFFER x 2097152: yes (the most in such a binding: 33554432)
+      STORAGE_BUFFER x 2097152: yes (the most in such a binding: 33554432)
+      SAMPLER x 2048: yes (the most in such a binding: 33554432)
+      ACCELERATION_STRUCTURE_KHR x 2097152: yes (the most in such a binding: 16)
+    timeline semaphore: signalled and waited for, at 1
+D3D12 device: not removed after the Vulkan devices were made and destroyed beside it, and a fence signalled through a queue of it was reached
+vulkan-probe: done

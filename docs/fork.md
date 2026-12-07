@@ -2195,3 +2195,57 @@ Sin comprobar:
   con las fases del fork: compila y sus pruebas unitarias pasan; no se
   ejecutó con ningún dispositivo.
 - Una semilla hecha como Series S en una ejecución como Series X.
+
+## Fase 10: el camino Vulkan, decidido desde el código, y su sonda
+
+El usuario pidió dejar una versión estable aparte (rama `stable-2026-12-07`
+en `638c4ac`) y empezar a quitar la capa intermedia de Linux
+(vkd3d-proton) haciendo que `larp` hable Vulkan. Esta fase **no dibuja
+nada por Vulkan**: decide la arquitectura con evidencia, deja la sonda que
+la comprueba en los dos PCs y un plan por etapas. Todo está en
+`docs/vulkan.md`; aquí va el resumen en la forma de las demás fases.
+**Nada del camino D3D12 cambió, y `crates/larp-shader/src` no se tocó:
+nadie retraduce por esta fase.**
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| `larp vulkan-probe` (`apps/larp/src/vulkanprobe.rs`): abre `vulkan-1.dll`, dice de cada tarjeta el driver, 59 extensiones y 121 características del inventario de `docs/vulkan.md`, límites, memoria y colas; crea un dispositivo con lo que hay; pregunta por arrays de 2^21 descriptores escritos estando enlazados; señala y espera un semáforo de línea de tiempo. Antes crea un dispositivo D3D12 y lo deja vivo, y al final comprueba que sigue funcionando (`--no-d3d12` lo omite) | ninguno: es un subcomando. No lo ejecuta nada de la capa | PC de Windows (RTX 5070 Ti, driver 621.47) y PC de Linux (RX 9060 XT, RADV de Mesa 26.3.1, bajo Proton), commit `22f7921`: código 0 en los dos, con y sin `--no-d3d12`, ninguna línea `FAILED`. Salidas completas en `docs/vulkan-probe/`. Compila en GitHub (el job de Windows) | nada |
+| `linux/run.sh --vulkan-probe`: ejecuta la sonda bajo Proton en el prefijo y con el entorno del título, en vez del título; escribe `vulkan-probe.log` y no toca `play.log` | la opción | PC de Linux: las dos ejecuciones de arriba | nada |
+| `docs/vulkan.md`: la decisión (backend de Vulkan dentro del mismo exe de Windows; no un ejecutable nativo), el inventario de cómo `larp-gpu` toca al host, el mapa D3D12 → Vulkan con las referencias a vkd3d-proton y lo que anuncia cada tarjeta, la decisión de shaders (DXIL → dxil-spirv como biblioteca primero), el techo de la ganancia y el plan por etapas | — | Las cifras del inventario salen de contar el árbol en `638c4ac`; las de vkd3d-proton, de su commit `16ff748b`; las de las tarjetas, de la sonda | La etapa 0b del plan: un perfil por módulo en el PC de Linux que diga cuánto de la CPU del frame es de vkd3d-proton |
+
+Dependencia nueva, solo de `apps/larp`: `ash` 0.38.0+1.3.281 (MIT o
+Apache-2.0), sin `libloading`. `apps/larp` usa además el crate `windows`
+del workspace (ya lo compilaba `larp-gpu`) para el dispositivo D3D12 de la
+sonda.
+
+Lo que la sonda estableció:
+
+- Un proceso de Windows bajo el Proton del usuario carga `vulkan-1.dll`, ve
+  la RX 9060 XT por RADV y crea un dispositivo con todo lo que la capa
+  necesitaría; en RADV no falta nada de lo que la capa usa hoy.
+- Un dispositivo D3D12 y uno de Vulkan conviven en el mismo proceso, en los
+  dos PCs (bajo Proton el de D3D12 es el de vkd3d-proton).
+- Diferencias que el diseño tiene que absorber: NVIDIA declara 1.048.576
+  descriptores por conjunto (como su tope de heap en D3D12), ondas de 32
+  fijas y búferes alineados a 16 bytes; RADV no tiene formatos D24.
+
+No se hizo, y por qué (detalle en `docs/vulkan.md`, sección 8):
+
+- **La primera pieza que dibuja por Vulkan** (`LARP_HOST_API=vulkan`, que
+  aún no existe): el programa de vértices de las pruebas de pipelines pone
+  todos los vértices en un punto (compararía dos imágenes vacías), y
+  convertir DXIL a SPIR-V en el PC de Windows pide enlazar dxil-spirv en el
+  build, que es ya la etapa 1 del plan. La primera prueba de equivalencia
+  recomendada es de cómputo, byte a byte.
+- Un ejecutable nativo de Linux: sería reescribir la parte de Wine que el
+  título usa.
+- Usar la interfaz de interoperación de vkd3d-proton: solo existe bajo
+  Proton y ataría la capa a sus detalles internos.
+- Elegir asignador de memoria para Vulkan, o abstraer `larp-gpu` con un
+  `trait`: antes de tener el segundo backend sería código para un caso
+  hipotético.
+
+Sin comprobar: todo rendimiento (no hay ningún número de Vulkan propio);
+cuánto de la CPU del frame es de vkd3d-proton; los escaladores por su API
+de Vulkan (en particular FSR 4 bajo Proton); que dxil-spirv se compile con
+MSVC dentro del build.
