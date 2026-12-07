@@ -49,6 +49,21 @@ Primera sesión real (RTX 5070 Ti Laptop). Medido:
   los dos PCs. `tools/sync-upstream.sh` dice cuánto falta para estar al
   día. La imagen no se ha mirado con este build.
 
+## Estado tras las sesiones con la fusión (7 dic 2026)
+
+- Linux (RX 9060 XT, Series X, 2560x1440 con FSR): mediana de 46,5 fps en
+  juego (32,1 en la primera sesión, a 4K), 0,9 s de espera por pipelines
+  (12,1 s), ningún shader sin traducir (2). Primer arranque con el traductor
+  de upstream 1.2.0: 13 min 29 s.
+- **`LARP_PIPELINE_VARIANTS_AHEAD` queda apagado por defecto** (fase 7): de
+  las variantes que preparó se usaron 13 de 2.017 en Windows y 2 de 1.998
+  en Linux, por 148 y 215 MB conservados y minutos de arranque; las
+  variantes que sí se compilaron en juego eran de pipelines que ninguna
+  sesión había dibujado. `1` lo enciende.
+- Los fps bajan con los draws por frame (51 fps con 1.500, 29 con 8.000;
+  «preparing» de 3 a 12 ms): por medir cuánto es de la capa y cuánto del
+  host (vkd3d-proton), con los bloques `frame costs` de las escenas cargadas.
+
 ## Cómo probar un build
 
 1. Instalar la versión FULL de upstream (trae DLSS, FSR, Agility SDK y los

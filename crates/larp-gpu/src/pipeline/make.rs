@@ -877,14 +877,20 @@ fn want(p: &Arc<Pending>) {
 /// that ask would make: the same key ([`quad_key`]), so the same
 /// [`Pending`] ([`shared`]), made by the same call ([`Pending::make`]).
 ///
-/// - `1` or unset: made by the workers while the title is held at its menu
+/// Off unless asked for. Two sessions with it on found almost none of what it
+/// made: 13 first asks of 2,017 kept on the RTX 5070 Ti (148 MB of blobs) and 2
+/// of 1,998 on the RX 9060 XT (215 MB, 236 s of the workers at the start),
+/// while the variants those sessions did compile in play, 7 and 6, were all of
+/// pipelines no run had drawn with: none it could have made.
+///
+/// - `1`: made by the workers while the title is held at its menu
 ///   (counted in the progress shown there), and kept alive within what the
 ///   list of earlier runs' draws leaves of [`keep_budget`]
 ///   ([`GUESS_ROOM`]); past that room, made for its blob and released, as
 ///   any pipeline nothing asked for, and then not made at all at the starts
 ///   that find the blob.
 /// - `blob`: none is kept alive; all are made for their blobs.
-/// - `0` or `off`: none is made before its draw, as before.
+/// - unset, `0` or `off`: none is made before its draw, as before.
 ///
 /// Off too where nothing is kept ([`keep_budget`] 0: there are no kept
 /// pipelines to make the variants of) and without blobs
@@ -917,9 +923,9 @@ const VARIANTS_BLOB: u8 = 2;
 
 fn parse_variants_ahead(raw: Option<&str>) -> u8 {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off") => VARIANTS_OFF,
+        None | Some("0" | "off") => VARIANTS_OFF,
         Some("blob" | "blobs") => VARIANTS_BLOB,
-        _ => VARIANTS_KEPT,
+        Some(_) => VARIANTS_KEPT,
     }
 }
 
@@ -3112,7 +3118,7 @@ mod tests {
 
     #[test]
     fn the_variants_are_made_ahead_and_kept_unless_set_to_blob_or_off() {
-        assert_eq!(parse_variants_ahead(None), VARIANTS_KEPT);
+        assert_eq!(parse_variants_ahead(None), VARIANTS_OFF);
         assert_eq!(parse_variants_ahead(Some("1")), VARIANTS_KEPT);
         assert_eq!(parse_variants_ahead(Some("anything")), VARIANTS_KEPT);
         assert_eq!(parse_variants_ahead(Some(" Blob ")), VARIANTS_BLOB);
