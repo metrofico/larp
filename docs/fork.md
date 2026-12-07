@@ -3887,10 +3887,10 @@ antes.**
   is waited for» de la línea de envíos habla de `LARP_GPU_TIMING`
   (`host.rs:4017`, `4116`), otra variable; la línea ahora la nombra.
 - Lo que sí añade a cada lista del host (`cardzones.rs`):
-  - un `EndQuery(TIMESTAMP)` en cada marca (`marked`, `cardzones.rs:306`):
+  - un `EndQuery(TIMESTAMP)` en cada marca (`marked`, `cardzones.rs:314`):
     con las sumas, una por cada cambio de pipeline entre draws
     (`draw.rs:3000`, `draws_by_pipeline`) y por cada cambio de programa de
-    cómputo, más el inicio de la lista y su cierre (`close_on`, `:336`).
+    cómputo, más el inicio de la lista y su cierre (`close_on`, `:344`).
     Con los números medidos: 3.534 + 1.972 tramos de draws y dispatches =
     5.506 marcas, más inicios y cierres de 218 listas y los de las listas
     de la capa. **Las 6.206 llamadas «BeginQuery / EndQuery» son, casi
@@ -3978,10 +3978,10 @@ hay espera. Los puntos de espera por frame son como mucho las llamadas
   (`Read::texture`), y las propias son las esperas de copia y de clamp
   (`Wait::global`) y el 0x420 (`sync_wait`). Solo 71 llevan acceso COMMON.
 - Cómo llegan: vkd3d-proton traduce etapa y acceso
-  (`command.c:22430-22600`), añade etapas a los accesos
+  (`command.c:22426-22605`), añade etapas a los accesos
   (`vk_sanitize_stage_flags_for_access`) y **une todas las entradas de una
-  llamada en una sola barrera de memoria** (`22787-22789`,
-  `d3d12_command_list_barrier_batch_add_global_transition`).
+  llamada en una sola barrera de memoria** (`22796`,
+  `d3d12_command_list_barrier_batch_add_global_transition`, 13699).
 - Qué hace RADV GFX12 con cada combinación, para una barrera sin imagen
   (`radv_cmd_buffer.c:7975-8025`, `8062-8136`; `ac_barrier.c`):
 
@@ -4027,7 +4027,7 @@ entre las dos.
 | Cambio | Interruptor | Comprobado | Por medir con el juego |
 |---|---|---|---|
 | **Ciclo A/B dentro de una partida** (`abcycle.rs`). La partida se corta en tramos de N segundos: uno de cada dos va como dicen las variables y, entre ellos, uno con un interruptor al revés, por turno. Se descartan los 30 primeros frames de cada tramo. Una línea por tramo (`A/B cycle (LARP_AB_CYCLE), stretch N`): qué estaba activo, frames, mediana y percentil 95 entre presents, y por frame draws, dispatches, entradas de buffer del título que ordenan algo, las que están entre dos lecturas (de cada clase), las pasadas al host, llamadas de barrera con algo que pasar y grabadas; con `LARP_HOST_PASSES`, pases abiertos y reanudados. Tras cada vuelta, una línea por interruptor (`A/B cycle so far`): diferencia media de su tramo contra los dos tramos base de antes y después, en ms y en %, pares usados y pares descartados por escena distinta (draws a más de un 15 %). No hay «fin de sesión» fiable en la capa: las últimas líneas `so far` del log son el resultado, como `times between presents over the run` | `LARP_AB_CYCLE=<segundos>` (**apagado**; mínimo 5) | `tools/check-windows.sh` con y sin diagnósticos, clippy sin avisos; pruebas `abcycle::tests` (turnos, emparejado, lectura de la variable): ver «Pruebas» | Todo: es el instrumento |
-| **Entradas de buffer del título entre dos lecturas, no pasadas** (`barriers.rs`, `Global::between_reads`, `Read::trim`): acceso antes y después solo de lectura, sin COMMON ni NO_ACCESS, y que no ordene execute-indirect (vkd3d-proton solo lee los argumentos en el orden de la lista a partir de una barrera así, `d3d12_barrier_invalidates_indirect_arguments`, `command.c:22766-22772`: esas se quedan). Una llamada que se queda sin entradas no se graba y no acaba pase. Las esperas propias y el 0x420 no se tocan. Dos interruptores, leídos al grabar cada llamada (un atómico): las que nombran un trabajo concreto antes, y las que nombran todo (SyncBefore ALL) | `LARP_BARRIER_SKIP_READS`, `LARP_BARRIER_SKIP_READS_ALL` (**apagados**) | prueba `barriers::tests` (qué se salta y qué no, incluidas las esperas de la capa): ver «Pruebas». **Nunca ejecutado con el título** | El ciclo: cuántas hay por frame y qué mueve quitarlas |
+| **Entradas de buffer del título entre dos lecturas, no pasadas** (`barriers.rs`, `Global::between_reads`, `Read::trim`): acceso antes y después solo de lectura, sin COMMON ni NO_ACCESS, y que no ordene execute-indirect (vkd3d-proton solo lee los argumentos en el orden de la lista a partir de una barrera así, `d3d12_barrier_invalidates_indirect_arguments`, `command.c:22387`, `22763-22769`: esas se quedan). Una llamada que se queda sin entradas no se graba y no acaba pase. Las esperas propias y el 0x420 no se tocan. Dos interruptores, leídos al grabar cada llamada (un atómico): las que nombran un trabajo concreto antes, y las que nombran todo (SyncBefore ALL) | `LARP_BARRIER_SKIP_READS`, `LARP_BARRIER_SKIP_READS_ALL` (**apagados**) | prueba `barriers::tests` (qué se salta y qué no, incluidas las esperas de la capa): ver «Pruebas». **Nunca ejecutado con el título** | El ciclo: cuántas hay por frame y qué mueve quitarlas |
 | **`LARP_CARD_TIMES` pausable**: con el interruptor encendido las listas no toman timestamps ni los leen | `LARP_CARD_TIMES_PAUSE` (**apagado**; el ciclo lo alterna solo si hay `LARP_CARD_TIMES`) | compila | Cuánto frena medir (pregunta 1). Con el ciclo, las sumas de `LARP_CARD_TIMES` salen bajas: reparten lo medido entre todos los frames |
 | **Recuento ligero**: `LARP_HOST_PASSES` sin `LARP_CARD_TIMES`; sus líneas siguen a la línea de frames | `LARP_HOST_PASSES=1` | compila | — |
 | **El contador de pases, corregido**: un timestamp o una query de oclusión no suspende; línea nueva con las llamadas de query por tipo, las entradas de textura del título y de la capa, y las idas y vueltas | `LARP_HOST_PASSES` | compila; reglas citadas arriba | «begun again after a suspension» real |
@@ -4090,6 +4090,18 @@ por frame no se verá. No se promete ningún fps.
 check -p larp-gpu --features diagnostics --tests` y `clippy -p larp-gpu`:
 sin avisos nuevos. `cargo test -p larp-shader -p larp-formats -p
 larp-core`: pasa.
+
+En el PC de Linux (RX 9060 XT, Proton Experimental con `umu-run`, clon y
+`CARGO_TARGET_DIR` aparte, commit `35c7465`, juego cerrado):
+
+- `cargo xwin test -p larp-gpu --lib --no-run --target
+  x86_64-pc-windows-msvc`, y `t.exe abcycle:: barriers::tests
+  cardzones::tests`: `6 passed; 0 failed` (las tres de `abcycle`, la de
+  `barriers`, las dos de `cardzones`).
+- `t.exe --ignored --test-threads=1 wait32_mask_on_guest_queues` en la
+  tarjeta, sin variables `LARP_*`: `1 passed`. Dice que el build con todo
+  apagado sigue enviando y esperando listas; **no** ejercita las barreras
+  del título (no hay prueba de dispositivo que las grabe sin el juego).
 
 ### No se hizo, y por qué
 
