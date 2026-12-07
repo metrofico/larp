@@ -22,6 +22,8 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+#[cfg(windows)]
+mod vulkanprobe;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -169,6 +171,15 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Say what the Vulkan this process reaches offers of what a Vulkan
+    /// host path would need, and make a device on each card (draws
+    /// nothing; `docs/vulkan.md`).
+    #[cfg(windows)]
+    VulkanProbe {
+        /// Do not make a D3D12 device beside the Vulkan ones.
+        #[arg(long)]
+        no_d3d12: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -283,6 +294,8 @@ fn main() -> Result<()> {
                 nvprofile::status(&names)
             }
         }
+        #[cfg(windows)]
+        Command::VulkanProbe { no_d3d12 } => vulkanprobe::run(no_d3d12),
     }
 }
 

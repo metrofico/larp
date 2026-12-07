@@ -23,6 +23,10 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+# Vulkan bindings for `larp vulkan-probe` only (`src/vulkanprobe.rs`; MIT OR Apache-2.0).
+# The loader is opened by name at run time; nothing is linked.
+ash = { version = "0.38.0", default-features = false, features = ["std", "debug"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

@@ -13,6 +13,7 @@ DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
+VULKAN_PROBE=0
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
@@ -30,6 +31,8 @@ Options:
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
+  --vulkan-probe           Run "larp.exe vulkan-probe" in the title's environment
+                           instead of the title (output: vulkan-probe.log)
   -h, --help               Show this help message
 EOF
 }
@@ -67,6 +70,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --print-env)
       PRINT_ENV=1
+      shift
+      ;;
+    --vulkan-probe)
+      VULKAN_PROBE=1
+      # Its own log: play.log stays the last run's.
+      export LARP_LINUX_LOG="$LARP_LINUX_DATA/vulkan-probe.log"
       shift
       ;;
     -h|--help)
@@ -275,6 +284,9 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   RUN_ARGS+=("--execute")
 fi
 RUN_ARGS+=("${PASS_ARGS[@]}")
+if [[ "$VULKAN_PROBE" -eq 1 ]]; then
+  RUN_ARGS=("vulkan-probe" "${PASS_ARGS[@]}")
+fi
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
