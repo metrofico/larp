@@ -2439,6 +2439,21 @@ medida que faltaba, que sí se puede comprobar aquí:
 |---|---|---|---|
 | Cuarta línea de `frame costs`: `submissions by stage, per frame ... (X ms in all): <etapa> N ms, ...`, cada 5 s y una vez por minuto la de la ejecución: el tiempo del hilo que envía en cada etapa de `Host::submit` (las 17 que ya marcaba `submitzones.rs` para el perfilador: el cerrojo, el plan, la comprobación contra los vuelos, el barrido, las vistas que esperaban, la pregunta al diario, los pasos de las listas, los preludios, el vaciado de refrescos, las instantáneas, los envíos de piezas, de texturas, pequeños y del heap, el trabajo de la tarjeta antes, el `ExecuteCommandLists` del host, lo de después, y la espera de un envío esperado), de mayor a menor, sin las de menos de 0,01 ms. «preparing» es la suma desde la pregunta al diario hasta el trabajo de la tarjeta antes, menos sus esperas por vuelos | `LARP_FRAME_COSTS` (el de la fase 8; `0` no lee ningún reloj ni dice la línea). Añade unas 17 lecturas de reloj por envío (unas 170 por frame con 10 envíos) y una suma atómica por etapa | Prueba unitaria en `framecosts.rs` (el texto, el orden, lo que se deja fuera, y que las etapas son las 17 primeras de `Place`). Dónde corrió: abajo | La línea, en una escena de más de 6.000 draws |
 
+Comprobado, y dónde (commit `6e34d55`, el juego cerrado en los dos PCs):
+
+- PC de Windows (RTX 5070 Ti): `cargo build --release -p larp` bien, 72 s,
+  sin avisos nuevos; las 4 pruebas de `framecosts` pasan; `cargo test
+  --workspace --no-fail-fast` sin fallos (larp_gpu 205, larp_hle 161,
+  larp_loader 6); y las 8 pruebas del dispositivo de la capa de los cuatro
+  pasos del workflow, en la tarjeta real y sin `LARP_WARP`, pasan (hacen
+  envíos por `Host::submit` con las etapas cronometradas).
+- PC de Linux (RX 9060 XT): `./linux/build.sh` bien, 30 s, sin avisos
+  nuevos; `./linux/run.sh --dry-run` código 0.
+- Aquí: `tools/check-windows.sh` y las pruebas de Linux.
+- **Sin comprobar:** la línea con un frame real del juego, y que sus 170
+  lecturas de reloj por frame no muevan `times between presents`
+  (`LARP_FRAME_COSTS=0` las quita).
+
 Candidatas, para cuando la línea y un perfil por cadena de llamadas digan
 dónde están los 12,7 ms (ninguna está hecha):
 
