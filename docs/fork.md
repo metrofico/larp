@@ -3461,9 +3461,39 @@ Trabajo DXIL / trabajo SPIR-V tras `dxil-spirv`; consola 4.028.
 `dx.op` de handles no cambian (5.791): no se quitó ningún handle. `UMin`
 en el heap de 2^21: 3.009 → 1.668. `SLOT` ahorra 3 instrucciones aquí (los
 programas de prueba casi solo escriben por vistas de escritura, que ya
-compartían el `UMin`); lo que valga en el título lo dirá la medida del PC
-de Linux. **Estos porcentajes no son los del título**: allí los `UMin`
-son el 4,9 % y las operaciones f16 pesan en unos pocos shaders.
+compartían el `UMin`). **Estos porcentajes no son los del título**: los
+de allí están abajo.
+
+### Recuento en los shaders del título, y pruebas en la tarjeta (PC de Linux, `6b1eff3`)
+
+Juego cerrado. `./linux/build.sh` rc 0 (37 s), `./linux/run.sh --dry-run`
+rc 0 (`0 missing`); las pruebas de Linux pasan; `f16_rounding --ignored`
+pasa (14 s). `shader_cost --view-heap 2097152` sobre `shaders.rpf` y el
+ejecutable, las seis ejecuciones con rc 0 (salidas en
+`~/.local/share/larp/shader-cost-f15-*.txt` de ese PC):
+
+| | `LARP_SHADER_OPT=127` | 255 (+`BITS`) | 639 (+`HALF`) | sin variable |
+|---|---|---|---|---|
+| Los 25.699 programas: trabajo DXIL (consola 36.247.758) | 96.050.888, ×2,65 | — | — | **91.820.757, ×2,53** (−4,4 %) |
+| … `UMin` | 5.561.538 | — | — | 4.270.326 |
+| … máximo por programa | ×37,55 | — | — | ×26,52 |
+| Los 11 pesados: trabajo DXIL (consola 23.558) | 97.727, ×4,15 | 95.998 | 86.597 | **84.736, ×3,60** (−13,3 %) |
+| `7115e46a79c78f98` (píxel) | 11.099, ×22,46 | | | 7.938, ×15,79 (−28 %) |
+| `659fe9cae59dbd88` (píxel) | 12.370, ×21,99 | | | 8.849, ×15,47 (−28 %) |
+| `59b1ba494f18c894` (píxel) | 12.270, ×20,38 | | | 8.798, ×14,35 (−28 %) |
+| `71883e40620a567a` (cómputo) | 6.413, ×4,42 | | | 5.561, ×3,74 (−13 %) |
+| `6d7fe7745ab9c6d8` (cómputo) | 31.133, ×3,52 | | | 30.590, ×3,43 |
+| Los otros seis | ×2,02 a ×2,88 | | | ×1,96 a ×2,75 |
+
+Los handles no cambian (`createHandleFromHeap` 869.031 → 869.009 en
+todos; 793 en los 11). Son instrucciones estáticas de DXIL, no tiempo.
+
+**En la RX 9060 XT, bajo Proton** (las pruebas de dispositivo de
+`larp-shader`, `emit::buffer_tests`, construidas con `cargo xwin test -p
+larp-shader --lib --no-run` y ejecutadas con umu-run, que comparan lo
+que deja cada programa con los bytes de la consola): **22 pasan con
+`LARP_SHADER_OPT=127` y las mismas 22 sin la variable**. `spirv_run` no
+se ejecutó en ese PC: no tiene `dxil-spirv`.
 
 ### La prueba de equivalencia (`tests/spirv_run.rs`)
 
