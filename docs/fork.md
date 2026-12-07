@@ -2209,7 +2209,7 @@ nadie retraduce por esta fase.**
 
 | Cambio | Interruptor | Comprobado | Por medir con el juego |
 |---|---|---|---|
-| `larp vulkan-probe` (`apps/larp/src/vulkanprobe.rs`): abre `vulkan-1.dll`, dice de cada tarjeta el driver, 59 extensiones y 121 características del inventario de `docs/vulkan.md`, límites, memoria y colas; crea un dispositivo con lo que hay; pregunta por arrays de 2^21 descriptores escritos estando enlazados; señala y espera un semáforo de línea de tiempo. Antes crea un dispositivo D3D12 y lo deja vivo, y al final comprueba que sigue funcionando (`--no-d3d12` lo omite) | ninguno: es un subcomando. No lo ejecuta nada de la capa | PC de Windows (RTX 5070 Ti, driver 621.47) y PC de Linux (RX 9060 XT, RADV de Mesa 26.3.1, bajo Proton), commit `22f7921`: código 0 en los dos, con y sin `--no-d3d12`, ninguna línea `FAILED`. Salidas completas en `docs/vulkan-probe/`. Compila en GitHub (el job de Windows) | nada |
+| `larp vulkan-probe` (`apps/larp/src/vulkanprobe.rs`): abre `vulkan-1.dll`, dice de cada tarjeta el driver, 59 extensiones y 121 características del inventario de `docs/vulkan.md`, límites, memoria y colas; crea un dispositivo con lo que hay; pregunta por arrays de 2^21 descriptores escritos estando enlazados; señala y espera un semáforo de línea de tiempo. Antes crea un dispositivo D3D12 y lo deja vivo, y al final comprueba que sigue funcionando (`--no-d3d12` lo omite) | ninguno: es un subcomando. No lo ejecuta nada de la capa | PC de Windows (RTX 5070 Ti, driver 621.47) y PC de Linux (RX 9060 XT, RADV de Mesa 26.3.1, bajo Proton), commit `22f7921`: código 0 en los dos, con y sin `--no-d3d12`, ninguna línea `FAILED`. Salidas completas en `docs/vulkan-probe/`. Compilado con MSVC en el PC de Windows (72 s) y con `cargo-xwin` en el de Linux (35 s), sin avisos nuevos; `tools/check-windows.sh` y las pruebas de Linux aquí. **GitHub no lo ha compilado ni probado**: Actions está desactivado en el fork (`Actions has been disabled for this repository`), y ya no se ejecutó nada para `638c4ac`, el commit anterior a esta fase | nada |
 | `linux/run.sh --vulkan-probe`: ejecuta la sonda bajo Proton en el prefijo y con el entorno del título, en vez del título; escribe `vulkan-probe.log` y no toca `play.log` | la opción | PC de Linux: las dos ejecuciones de arriba | nada |
 | `docs/vulkan.md`: la decisión (backend de Vulkan dentro del mismo exe de Windows; no un ejecutable nativo), el inventario de cómo `larp-gpu` toca al host, el mapa D3D12 → Vulkan con las referencias a vkd3d-proton y lo que anuncia cada tarjeta, la decisión de shaders (DXIL → dxil-spirv como biblioteca primero), el techo de la ganancia y el plan por etapas | — | Las cifras del inventario salen de contar el árbol en `638c4ac`; las de vkd3d-proton, de su commit `16ff748b`; las de las tarjetas, de la sonda | La etapa 0b del plan: un perfil por módulo en el PC de Linux que diga cuánto de la CPU del frame es de vkd3d-proton |
 
@@ -2249,3 +2249,9 @@ Sin comprobar: todo rendimiento (no hay ningún número de Vulkan propio);
 cuánto de la CPU del frame es de vkd3d-proton; los escaladores por su API
 de Vulkan (en particular FSR 4 bajo Proton); que dxil-spirv se compile con
 MSVC dentro del build.
+
+GitHub: desde `a9bb2a0` (6 dic, 23:32 UTC) no hay ninguna ejecución; ni el
+push de `638c4ac` ni los de esta fase lanzaron nada, y lanzarla a mano
+responde que Actions está desactivado en el repositorio. No se tocó ese
+ajuste: es del usuario. Hasta que se reactive, lo único que compila y
+prueba el código de Windows son los dos PCs.
