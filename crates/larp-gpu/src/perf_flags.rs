@@ -57,6 +57,16 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_heap_feed_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_HEAP_FEED_DIRECT",
+        "fed graphics heap written straight into a card buffer the CPU maps",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

@@ -16,6 +16,22 @@
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
 //!
+//! The direct feed (`LARP_HEAP_FEED_DIRECT`, [`direct`]): where the host
+//! has heaps in the card's memory that the CPU maps, the card buffer is
+//! placed in one and stays mapped, and an announcement writes its bytes
+//! from title memory straight into it at the offset they have in the heap,
+//! under the feed's lock, in the order the announcements are made. Nothing
+//! is staged, queued or sent: no upload memory, no copy on the copy queue,
+//! no list of it and no wait of a submission's queue for it on the heap's
+//! account. The bytes the card buffer holds once an announcement returns
+//! are the ones its copy would have put there once it had run, and they
+//! are there sooner: lists sent before the announcement that have not run
+//! read them too. That is the console's own order (a CPU write there is
+//! seen by all GPU work that has not run), and what the copy queue's order
+//! already allowed: its copies are ordered against neither host queue's
+//! earlier work, because the title's events state ranges "that no list
+//! still to run depends on as they were" (`crate::queues`).
+//!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
@@ -216,6 +232,10 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// With the direct feed ([`direct`]): where the card buffer is mapped
+    /// (`Shadow::fed_data`), the address of the heap's first byte in it.
+    /// 0 where copies are queued.
+    card: usize,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -236,6 +256,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    card: 0,
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -261,6 +282,46 @@ pub fn transient_pool(range: (usize, usize)) {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// `LARP_HEAP_FEED_DIRECT` (on; `0`/`off` queues copies for the copy
+/// queue as before): the card buffer in a heap the CPU maps, written at
+/// the announcements (the module's words on the direct feed).
+pub(crate) fn direct() -> bool {
+    crate::perf_flags::opt_heap_feed_direct()
+}
+
+/// Whether the feed writes the card buffer itself ([`Feed::card`] set).
+static DIRECT: AtomicBool = AtomicBool::new(false);
+
+/// With the direct feed, ahead of a submission's lists: an announcement
+/// under way on another thread has written its bytes when this returns (it
+/// writes under the feed's lock), as the send of queued copies waited on
+/// that lock for an announcement that was queueing. Nothing where copies
+/// are queued.
+pub(crate) fn landed() {
+    if DIRECT.load(Ordering::Acquire) {
+        drop(feed());
+    }
+}
+
+/// Title bytes `[from, to)` straight into the card buffer mapped at `card`
+/// (the address of the byte of title address `start` in it): the direct
+/// feed's whole step.
+fn put(card: usize, start: usize, from: usize, to: usize) {
+    take(from, (card + (from - start)) as *mut u8, to - from);
+    fence();
+}
+
+/// Behind stores into the mapped card buffer, which are write-combined:
+/// they leave the processor's buffers before this returns, so that a list
+/// sent after it reads them.
+fn fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a store fence; every x86-64 processor has it.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -335,7 +396,26 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// With the direct feed ([`Feed::card`] set) the bytes go straight into
+    /// the card buffer ([`put`]) and nothing is queued; never `Err`.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.card != 0 {
+            // With the check: taken into the model, and from there into
+            // the card buffer (write-combined: not read back).
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: the mapped card buffer holds the heap's range,
+                // apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), (self.card + (from - start)) as *mut u8, to - from) };
+                fence();
+                return Ok(());
+            }
+            put(self.card, start, from, to);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -388,6 +468,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        // Mapped for the feed: the whole range is written here, and each
+        // announcement's from now on.
+        feed.card = shadow.fed_data() as usize;
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -418,12 +501,22 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        let direct = feed.card != 0;
+        DIRECT.store(direct, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if direct {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory that the CPU maps, written \
+                 from title memory at the title's announcements (LARP_HEAP_FEED_DIRECT; no copy queued or sent for it); \
+                 nothing compared, nothing fetched back, no guards"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -1537,6 +1630,25 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    // With `LARP_CARD_TIMES` an INFO line, either way of feeding: what the
+    // announcements carry and how long they hold the feed's lock, which is
+    // where their bytes are taken (into upload memory, or into the card
+    // buffer itself).
+    if crate::cardzones::times() {
+        let (ranges, bytes) = (0..EVENTS).fold((0, 0), |(r, b), e| (r + c[2 * e], b + c[2 * e + 1]));
+        tracing::info!(
+            "the fed graphics heap's announcements (LARP_CARD_TIMES), per frame: {:.1} ranges, {:.2} MB, the feed's lock \
+             held by them {:.0} microseconds; {}",
+            n(ranges),
+            mb(bytes),
+            n(c[HELD_US]),
+            if DIRECT.load(Ordering::Acquire) {
+                "written straight into the card buffer (LARP_HEAP_FEED_DIRECT), nothing of them on the copy queue"
+            } else {
+                "taken into upload memory and copied in by the copy queue"
+            },
+        );
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1672,6 +1784,70 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The direct feed against the queued one, with no card: the same
+    /// announcements over the same title memory, written between them as a
+    /// title writes it. Queued, each range's bytes are taken at its
+    /// announcement and copied in at the next send, in order; direct, they
+    /// are written at the announcement ([`put`]). At every send the two
+    /// card buffers hold the same bytes, the card's own ranges untouched in
+    /// both.
+    #[test]
+    fn the_direct_feed_leaves_the_card_buffer_as_the_queued_copies_do() {
+        const LEN: usize = 1 << 16;
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut title: Vec<u8> = (0..LEN).map(|_| next() as u8).collect();
+        let start = title.as_ptr() as usize;
+        // The first fill: both hold title memory whole.
+        let mut queued_card = title.clone();
+        let mut direct_card = vec![0u8; LEN];
+        put(direct_card.as_mut_ptr() as usize, start, start, start + LEN);
+        assert_eq!(direct_card, queued_card);
+        // The card's own ranges: what the card wrote there, in both.
+        let own = [(start + 0x3000, start + 0x4800), (start + 0x9000, start + 0x9040)];
+        for &(a, b) in &own {
+            for i in a - start..b - start {
+                (queued_card[i], direct_card[i]) = (0xC4, 0xC4);
+            }
+        }
+        let mut waiting: Vec<(usize, Vec<u8>)> = Vec::new();
+        for step in 0..4000 {
+            // The title writes a stretch, and announces one that may or may
+            // not hold it (what it does not announce stays off the card).
+            let at = next() as usize % LEN;
+            let n = (1 + next() as usize % 300).min(LEN - at);
+            for byte in &mut title[at..at + n] {
+                *byte = next() as u8;
+            }
+            let from = (at + next() as usize % 64).saturating_sub(32).min(LEN - 1);
+            let to = (from + 1 + next() as usize % 5000).min(LEN);
+            for (a, b) in outside(start + from, start + to, &own) {
+                waiting.push((a - start, title[a - start..b - start].to_vec()));
+                put(direct_card.as_mut_ptr() as usize, start, a, b);
+            }
+            // A submission: the queued copies go in, in order.
+            if step % 7 == 0 {
+                for (at, bytes) in waiting.drain(..) {
+                    queued_card[at..at + bytes.len()].copy_from_slice(&bytes);
+                }
+                assert_eq!(direct_card, queued_card, "at step {step}");
+            }
+        }
+        for &(a, b) in &own {
+            assert!(direct_card[a - start..b - start].iter().all(|&byte| byte == 0xC4));
         }
     }
 }

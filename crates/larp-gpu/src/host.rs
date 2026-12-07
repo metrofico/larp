@@ -9971,6 +9971,9 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        // The fed heap written straight into its card buffer: what an
+        // announcement under way writes is there before the lists go.
+        crate::heapfeed::landed();
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
@@ -15069,6 +15072,59 @@ impl Host {
         Some((buffer, heap))
     }
 
+    /// [`Host::uav_buffer_in_heap`] over a heap in the card's memory that
+    /// the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`), with the buffer mapped:
+    /// the CPU writes its bytes where the card reads them, write-combined
+    /// over the bus, and must not read them. `None` where the host has no
+    /// such heaps or the heap, the buffer or the mapping could not be made
+    /// (said, but for a host without such heaps): the caller then takes a
+    /// heap no CPU maps.
+    pub(crate) fn mapped_uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.ok().and(heap) else {
+            tracing::warn!(size, "host buffers: no heap in the card's memory that the CPU maps for an unordered-access buffer");
+            return None;
+        };
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer in a heap the CPU maps; it stays mapped
+        // while it lives.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: a buffer in the card's memory that the CPU maps did not map");
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
     /// `from` (a multiple of 64 KiB) of `heap`, a heap of
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
@@ -15460,6 +15516,75 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
         return false;
     }
     upper.contains("RTX 50")
+}
+
+#[cfg(test)]
+mod mapped_heap_tests {
+    use super::*;
+
+    /// On the host device: the buffer the direct feed writes
+    /// (`crate::heapfeed::direct`, [`Host::mapped_uav_buffer_in_heap`]).
+    /// What the CPU writes through its mapping is what the card copies out
+    /// of it, through the buffer itself and through a buffer placed on
+    /// another line of its heap (`Shadow::on_element`), and bytes written
+    /// over them later are the ones a later list copies out.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn bytes_written_into_the_mapped_card_heap_are_the_ones_the_card_reads() {
+        const SIZE: u64 = 4 << 20;
+        const LEAD: u64 = 2 << 16;
+        const LINE: u64 = 1 << 16;
+        let host = host().expect("a D3D12 device");
+        let Some((buffer, heap, data)) = host.mapped_uav_buffer_in_heap(Pool::FedHeap, SIZE, LEAD) else {
+            eprintln!("the host has no heaps in the card's memory that the CPU maps: nothing to test");
+            return;
+        };
+        let other = host.uav_buffer_from(&heap, LINE, LEAD - LINE + SIZE).expect("a buffer on another line of the heap");
+        let back = host.read_back_buffer(Pool::FedHeap, 2 * SIZE).expect("a read-back buffer");
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let pattern = |round: u64| -> Vec<u8> {
+            (0..SIZE).map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(round * 97) >> 5) as u8).collect()
+        };
+        // The whole buffer first, then a range in its middle written over.
+        for (round, (from, to)) in [(0, SIZE), (SIZE / 3, SIZE / 3 + 70_000)].into_iter().enumerate() {
+            let bytes = pattern(round as u64);
+            // SAFETY: the buffer's mapping, of `SIZE` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(from as usize), data.add(from as usize), (to - from) as usize);
+                std::arch::x86_64::_mm_sfence();
+            }
+            let (lease, list) = host.small_list().expect("a list");
+            // SAFETY: an open list of ours; live buffers, kept past the
+            // wait below.
+            unsafe {
+                list.CopyBufferRegion(&back, 0, &buffer, 0, SIZE);
+                list.CopyBufferRegion(&back, SIZE, &other, LEAD - LINE, SIZE);
+                list.Close().expect("the list closes");
+                host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+                host.queues[crate::queues::GRAPHICS].Signal(&fence, round as u64 + 1).expect("a signal");
+                fence.SetEventOnCompletion(round as u64 + 1, HANDLE::default()).expect("the list has run");
+            }
+            keep_small(0, (lease, list), Vec::new());
+            let mut read = std::ptr::null_mut();
+            // SAFETY: a read-back buffer no list writes now, of `2 * SIZE`
+            // bytes.
+            let got = unsafe {
+                back.Map(0, None, Some(&mut read)).expect("the read-back maps");
+                let got = std::slice::from_raw_parts(read.cast::<u8>(), 2 * SIZE as usize).to_vec();
+                back.Unmap(0, None);
+                got
+            };
+            let (through_buffer, through_other) = got.split_at(SIZE as usize);
+            // What the card holds: the first round's bytes, the second's
+            // over its range.
+            let mut expected = pattern(0);
+            if round == 1 {
+                expected[from as usize..to as usize].copy_from_slice(&bytes[from as usize..to as usize]);
+            }
+            assert!(through_buffer == &expected[..], "round {round}: the card read other bytes through the mapped buffer");
+            assert!(through_other == &expected[..], "round {round}: the card read other bytes through a buffer on another line");
+        }
+    }
 }
 
 #[cfg(test)]

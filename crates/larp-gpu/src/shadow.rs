@@ -123,6 +123,11 @@ pub(crate) struct Shadow {
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
+    /// Of the fed heap, where `buffer` is in card memory the CPU maps
+    /// ([`Shadow::fed_copy`], `crate::heapfeed::direct`): where it is
+    /// mapped, for the feed alone, which writes it and never reads it.
+    /// Null otherwise.
+    fed_data: *mut u8,
     /// Of such a copy: a buffer object the CPU writes and the GPU only
     /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
     /// but its truth is title memory, whose bytes go up to it at its first
@@ -1980,6 +1985,7 @@ impl Shadow {
             pieces: false,
             fed: false,
             lines: None,
+            fed_data: std::ptr::null_mut(),
             uploaded: None,
             readback: None,
             held: Default::default(),
@@ -2077,9 +2083,26 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
+    ///
+    /// With the direct feed (`crate::heapfeed::direct`) the host heap is
+    /// one the CPU maps where the host has such heaps, and the buffer is
+    /// mapped for the feed ([`Shadow::fed_data`]): the layer's other paths
+    /// see the same copy, with no CPU side.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let mapped = if crate::heapfeed::direct() {
+            host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap, fed_data) = match mapped {
+            Some(made) => made,
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, std::ptr::null_mut())
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2087,8 +2110,15 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_data = fed_data;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Of the fed heap: where its buffer is mapped for the feed to write
+    /// (`crate::heapfeed::direct`), null where no CPU maps it.
+    pub(crate) fn fed_data(&self) -> *mut u8 {
+        self.fed_data
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
