@@ -22,6 +22,11 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+# The example `shader_cost` finds containers as `larp translate` does.
+[dev-dependencies]
+larp-game.workspace = true
+memchr.workspace = true
+
 # The tests that run translations on the host GPU (`emit::buffer_tests`),
 # through `emit::host`.
 [target.'cfg(windows)'.dev-dependencies]
