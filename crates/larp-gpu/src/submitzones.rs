@@ -99,6 +99,10 @@ thread_local! {
 fn timed(next: Option<usize>) -> Option<(usize, std::time::Instant)> {
     let now = std::time::Instant::now();
     let before = TIMED.with(|t| t.replace(next.map(|stage| (stage, now))));
+    // With the card's sums, the stages go by the card's clock too.
+    if let Some(stage) = next {
+        crate::cardzones::stage(stage, now, before.is_none());
+    }
     if let Some((stage, since)) = before {
         crate::framecosts::stage(stage, (now - since).as_micros() as u64);
     }

@@ -310,7 +310,7 @@ pub(crate) fn add(of: Once, n: u64) {
 
 /// The stages of a submission that are timed, in the order of
 /// `crate::submitzones::Place`'s first ones, and what the line calls each.
-const STAGE_NAMES: [&str; 17] = [
+pub(crate) const STAGE_NAMES: [&str; 17] = [
     "waiting for the submission lock",
     "the card-order plan",
     "the check against the flights (its waits for them included)",

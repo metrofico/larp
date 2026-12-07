@@ -470,13 +470,16 @@ fn behind_name(behind: u8) -> &'static str {
 
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
-/// the call that sent its first lists (0: not read); and the waits put on
-/// the queue ahead of them (`WAIT_` bits).
-#[derive(Clone, Copy, Default)]
+/// the call that sent its first lists (0: not read); the waits put on
+/// the queue ahead of them (`WAIT_` bits); and where the sending thread
+/// had been in its submission until then ([`PREP`]; none where its stages
+/// are not timed).
+#[derive(Clone, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    prep: Option<std::sync::Arc<[(u8, u64)]>>,
 }
 
 impl Sending {
@@ -487,6 +490,7 @@ impl Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            prep: PREP.with_borrow(|p| (p.base.is_some() && !p.marks.is_empty()).then(|| p.marks.as_slice().into())),
         }
     }
 }
@@ -494,7 +498,46 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, prep: None }) };
+    /// Where this thread has been in the submission it prepares
+    /// ([`stage`]).
+    static PREP: RefCell<Prep> = const { RefCell::new(Prep { base: None, marks: Vec::new() }) };
+}
+
+/// The stages of the submission a thread prepares, as the graphics
+/// queue's clock read when each began: for the time the queue had nothing
+/// to run before the submission was sent ([`between`]), by what its
+/// sender was at.
+struct Prep {
+    /// When the submission began: our clock, the graphics queue's then,
+    /// and that clock's ticks a second.
+    base: Option<(std::time::Instant, u64, u64)>,
+    /// Each stage (`crate::submitzones::Place`) with the queue's clock at
+    /// its start, in order; the first is the submission's begin.
+    marks: Vec<(u8, u64)>,
+}
+
+/// The thread's submission is at stage `at` (a `crate::submitzones::Place`
+/// of `Host::submit`) from `now` on; `begins`: its first stage, where the
+/// graphics queue's clock is read against ours once for the submission.
+/// With the sums on only.
+pub(crate) fn stage(at: usize, now: std::time::Instant, begins: bool) {
+    if !times() {
+        return;
+    }
+    PREP.with_borrow_mut(|p| {
+        if begins {
+            p.marks.clear();
+            p.base = crate::host::host()
+                .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+                .filter(|&(_, hz)| hz != 0)
+                .map(|(card, hz)| (now, card, hz));
+        }
+        if let Some((began, card, hz)) = p.base {
+            let ticks = (now.saturating_duration_since(began).as_nanos() * u128::from(hz) / 1_000_000_000) as u64;
+            p.marks.push((at as u8, card + ticks));
+        }
+    });
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -504,9 +547,11 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
     if !times() {
         return;
     }
-    if SENT.get().submission == 0 {
+    let sent = SENT.take();
+    if sent.submission == 0 {
         SENT.set(Sending::now(host, queue));
     } else {
+        SENT.set(sent);
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
         WAITS[queue].store(0, Ordering::Relaxed);
@@ -571,7 +616,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent.clone() } else { sent.clone() });
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -735,6 +780,10 @@ struct Gaps {
     /// Before a submission's first list, until the submission was sent:
     /// the queue had nothing to run.
     unsent: Sum,
+    /// `unsent` on the graphics queue, in ticks, by where the thread that
+    /// sent the submission was meanwhile ([`Prep`]): each stage of its
+    /// submission, and last the time before its submission began.
+    unsent_at: [u64; UNSENT_PLACES],
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
@@ -759,6 +808,29 @@ impl Sum {
             self.ticks += ticks;
             self.longest = self.longest.max(ticks);
         }
+    }
+}
+
+/// The places of [`Gaps::unsent_at`]: the stages of a submission
+/// (`crate::framecosts::STAGE_NAMES`) and the time before it began.
+const UNSENT_PLACES: usize = crate::framecosts::STAGE_NAMES.len() + 1;
+
+/// Adds the ticks of `[from, to)`, time a queue had nothing to run before
+/// a submission was sent, to `at` by where the sender was: before the
+/// first of `marks` (its submission's begin) to the last place, then each
+/// stage from its mark to the next one's (the last: to `to`).
+fn unsent_by(at: &mut [u64; UNSENT_PLACES], marks: &[(u8, u64)], from: u64, to: u64) {
+    let Some(&(_, began)) = marks.first() else {
+        return;
+    };
+    let mut from = from.min(to);
+    let before = began.clamp(from, to);
+    at[UNSENT_PLACES - 1] += before - from;
+    from = before;
+    for (i, &(stage, _)) in marks.iter().enumerate() {
+        let end = marks.get(i + 1).map_or(to, |next| next.1).clamp(from, to);
+        at[usize::from(stage).min(UNSENT_PLACES - 2)] += end - from;
+        from = end;
     }
 }
 
@@ -792,6 +864,11 @@ fn between(queue: usize, late: u64) -> Gaps {
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                if queue == crate::queues::GRAPHICS
+                    && let Some(marks) = &s.sent.prep
+                {
+                    unsent_by(&mut gaps.unsent_at, marks, spans.reach, cut);
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -839,6 +916,12 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // The graphics queue's time with nothing to run before a submission
+    // was sent, by where its sender was, in milliseconds a frame.
+    let mut unsent: Vec<(f64, &str)> = Vec::new();
+    // Both queues' stretches by class: draws, dispatches, the layer's own
+    // lists, and what a list holds before its first draw or dispatch.
+    let mut classes = [0.0; 4];
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -856,6 +939,11 @@ pub(crate) fn report() {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
+            classes[class_of(name)] += ms(s.ticks) / frames;
+        }
+        if queue == crate::queues::GRAPHICS {
+            let places = crate::framecosts::STAGE_NAMES.into_iter().chain(["before its submission began"]);
+            unsent.extend(gaps.unsent_at.iter().zip(places).map(|(&ticks, place)| (ms(ticks) / frames, place)));
         }
         all.extend(
             sums.into_iter()
@@ -922,6 +1010,26 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    tracing::info!(
+        "the card's time by class of work (LARP_CARD_TIMES), per frame over {frames:.0} frames, both queues: draws {:.2} \
+         ms, dispatches {:.2} ms, the layer's own lists {:.2} ms, lists' starts before a draw or dispatch {:.2} ms (a \
+         stretch runs to the next mark: it holds the clears, copies and barriers recorded behind its work)",
+        classes[CLASS_DRAWS],
+        classes[CLASS_DISPATCHES],
+        classes[CLASS_LAYER],
+        classes[CLASS_START],
+    );
+    unsent.retain(|(ms, _)| *ms >= 0.005);
+    if !unsent.is_empty() {
+        unsent.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let said: Vec<String> = unsent.iter().map(|(ms, place)| format!("{place} {ms:.3} ms")).collect();
+        tracing::info!(
+            "the time the graphics queue had nothing to run before a submission was sent (LARP_CARD_TIMES), per frame \
+             over {frames:.0} frames, by where the thread that sent it was meanwhile (the stages of its submission; \
+             before it: the title's own time and the layer's outside a submission): {}",
+            said.join(", ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -937,6 +1045,32 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+/// What the name of a list of the layer's own starts with ([`layer`]'s
+/// callers; [`class_of`] finds them by it).
+const LAYER: &str = "layer: ";
+
+const CLASS_DRAWS: usize = 0;
+const CLASS_DISPATCHES: usize = 1;
+const CLASS_LAYER: usize = 2;
+const CLASS_START: usize = 3;
+
+/// The class of the work a mark's `name` stands for, for [`report`]'s sums
+/// by class: draws ([`pipeline`]'s names for graphics pipelines, and the
+/// profiler's by targets), the layer's own lists, a list's start, and
+/// dispatches (everything else: a compute pipeline goes under its
+/// programs alone).
+fn class_of(name: &str) -> usize {
+    if name == START {
+        CLASS_START
+    } else if name.starts_with(LAYER) {
+        CLASS_LAYER
+    } else if name.starts_with("draws") {
+        CLASS_DRAWS
+    } else {
+        CLASS_DISPATCHES
+    }
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
@@ -974,5 +1108,61 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_go_to_their_class() {
+        assert_eq!(class_of("draws: vertex 25ebc92075b62822 + pixel 48e74d16cbfa45e3"), CLASS_DRAWS);
+        assert_eq!(class_of("draws"), CLASS_DRAWS);
+        assert_eq!(class_of("compute 5cf00dc39042edaf"), CLASS_DISPATCHES);
+        assert_eq!(class_of("dispatches"), CLASS_DISPATCHES);
+        assert_eq!(class_of("layer: upscaler (FSR)"), CLASS_LAYER);
+        assert_eq!(class_of(START), CLASS_START);
+    }
+
+    /// The time a queue had nothing to run goes to the stages of the
+    /// sender's submission it lay in, and to "before" what lay ahead of
+    /// its begin; nothing outside the stretch is counted.
+    #[test]
+    fn an_empty_queues_time_goes_to_where_the_sender_was() {
+        use crate::submitzones::Place;
+        let (lock, begin, textures, execute) =
+            (Place::Lock as u8, Place::Begin as u8, Place::TextureSend as u8, Place::Execute as u8);
+        let marks = [(lock, 1000), (begin, 1010), (textures, 1100), (execute, 1400)];
+        const BEFORE: usize = UNSENT_PLACES - 1;
+        // The queue ran dry before the submission began; sent in Execute.
+        let mut at = [0; UNSENT_PLACES];
+        unsent_by(&mut at, &marks, 900, 1450);
+        assert_eq!(at[BEFORE], 100);
+        assert_eq!(at[usize::from(lock)], 10);
+        assert_eq!(at[usize::from(begin)], 90);
+        assert_eq!(at[usize::from(textures)], 300);
+        assert_eq!(at[usize::from(execute)], 50);
+        assert_eq!(at.iter().sum::<u64>(), 550);
+        // It ran dry in the middle of the texture sends.
+        let mut at = [0; UNSENT_PLACES];
+        unsent_by(&mut at, &marks, 1250, 1400);
+        assert_eq!(at[usize::from(textures)], 150);
+        assert_eq!(at.iter().sum::<u64>(), 150);
+        // A send ahead (sent during the texture sends, the later marks not
+        // yet taken): all before it.
+        let mut at = [0; UNSENT_PLACES];
+        unsent_by(&mut at, &marks[..3], 1050, 1200);
+        assert_eq!(at[usize::from(begin)], 50);
+        assert_eq!(at[usize::from(textures)], 100);
+        // Nothing where the queue never stood empty, or with no marks.
+        let mut at = [0; UNSENT_PLACES];
+        unsent_by(&mut at, &marks, 1500, 1500);
+        unsent_by(&mut at, &[], 0, 5000);
+        assert_eq!(at, [0; UNSENT_PLACES]);
+        // A queue that ran dry and was fed before the submission began.
+        unsent_by(&mut at, &marks, 500, 800);
+        assert_eq!(at[BEFORE], 300);
+        assert_eq!(at.iter().sum::<u64>(), 300);
     }
 }
