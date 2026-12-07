@@ -128,6 +128,11 @@ pub(crate) struct Shadow {
     /// mapped, for the feed alone, which writes it and never reads it.
     /// Null otherwise.
     fed_data: *mut u8,
+    /// Of a buffer object's or a taken buffer's copy whose `buffer` is in
+    /// card memory the CPU maps ([`uploads_direct`]): where it is mapped,
+    /// for its uploads alone ([`owned_upload`]), which write it and never
+    /// read it. Null otherwise.
+    up_data: *mut u8,
     /// Of such a copy: a buffer object the CPU writes and the GPU only
     /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
     /// but its truth is title memory, whose bytes go up to it at its first
@@ -1986,6 +1991,7 @@ impl Shadow {
             fed: false,
             lines: None,
             fed_data: std::ptr::null_mut(),
+            up_data: std::ptr::null_mut(),
             uploaded: None,
             readback: None,
             held: Default::default(),
@@ -2034,9 +2040,17 @@ impl Shadow {
             }
             buffer
         });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        // A taken buffer that is no readback object's (those go up on the
+        // graphics queue, `crate::host` `small_and_heap_send`), with the
+        // direct uploads: in card memory the CPU maps.
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let direct = taken && pooled.is_none() && readback.is_none() && uploads_direct() >= DIRECT_TAKEN;
+        let mapped = if direct { host()?.mapped_uav_buffer(size, true) } else { None };
+        let (buffer, up_data) = match (pooled, mapped) {
+            (Some(buffer), _) => (buffer, std::ptr::null_mut()),
+            (None, Some(made)) => made,
+            (None, None) => (host()?.owned_title_buffer(size, None)?, std::ptr::null_mut()),
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2045,7 +2059,11 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
+        shadow.up_data = up_data;
+        if !up_data.is_null() {
+            DIRECT_MADE.store(true, Ordering::Release);
+        }
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2054,7 +2072,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2221,16 +2239,30 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    ///
+    /// With the direct uploads ([`uploads_direct`]) the buffer is in card
+    /// memory the CPU maps where the host has such heaps, mapped for the
+    /// uploads ([`Shadow::up_data`]): the layer's other paths see the same
+    /// copy, with no CPU side.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let mapped = if uploads_direct() >= DIRECT_OBJECTS { host.mapped_uav_buffer(size, false) } else { None };
+        let (buffer, up_data) = match mapped {
+            Some(made) => made,
+            None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut()),
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.up_data = up_data;
+        if !up_data.is_null() {
+            DIRECT_MADE.store(true, Ordering::Release);
+        }
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3894,14 +3926,22 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// find waits for, is held while this waits for an upload under way on
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
+///
+/// A copy whose uploads are written straight into it (`direct`,
+/// [`Shadow::up_data`]) takes the lock alone, for the same order, and no
+/// piece: nothing is queued for it.
 fn first_sends(
     len: u64,
+    direct: bool,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
+) -> Result<(std::sync::MutexGuard<'static, Sends>, Option<crate::staging::Piece>), crate::staging::Want> {
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if direct {
+        return Ok((sends, None));
+    }
     let piece = sends.staging.cut_from(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
-    Ok((sends, piece))
+    Ok((sends, Some(piece)))
 }
 
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
@@ -3911,13 +3951,24 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+///
+/// A copy mapped for its uploads ([`Shadow::up_data`], [`uploads_direct`])
+/// has the bytes written straight into its buffer in that same section,
+/// and nothing queued: a later upload still holds later bytes, and a
+/// submission's lists go once an upload under way has written
+/// ([`uploads_landed`]).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if !shadow.up_data.is_null() {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        owned_upload_held(sends, None, shadow, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, Some(piece), shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -3953,16 +4004,23 @@ fn no_upload(shadow: &Shadow) {
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least); with no piece, for a copy mapped for its
+/// uploads ([`Shadow::up_data`]), the bytes go straight into its buffer.
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
+    piece: Option<crate::staging::Piece>,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
+    let began = crate::cardzones::times().then(std::time::Instant::now);
     let len = shadow.len;
-    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
+    let (data, queued) = match piece {
+        Some(crate::staging::Piece { buffer, offset, data, arena }) => (data, Some((buffer, offset, arena))),
+        None => (shadow.up_data, None),
+    };
+    // SAFETY: the upload memory's mapping, or the copy's own buffer's (its
+    // size is `len` on 64 KiB), `len` bytes at least; written by this
+    // thread alone under the lock.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
@@ -3983,9 +4041,7 @@ fn owned_upload_held(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
+                title_bytes_up(shadow.start, into);
                 crate::bufobj::sent(object, why, into);
             }
         }
@@ -3999,9 +4055,8 @@ fn owned_upload_held(
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
+            } else {
+                title_bytes_up(shadow.start, into);
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -4010,8 +4065,130 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+    let class = usize::from(shadow.uploaded.is_none());
+    match queued {
+        Some((upload, offset, arena)) => {
+            sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+            OWNED_WAITING.store(true, Ordering::Release);
+        }
+        None => {
+            // Write-combined stores: out of the processor's buffers before
+            // the lock goes, so that a list sent after it reads them.
+            fence();
+            DIRECT_UPLOADS[2 * class].fetch_add(1, Ordering::Relaxed);
+            DIRECT_UPLOADS[2 * class + 1].fetch_add(len, Ordering::Relaxed);
+        }
+    }
+    if let Some(began) = began {
+        UPLOADS_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// An upload's bytes: title memory from `start` on into `into`, upload
+/// memory or the copy's own mapped buffer (written, never read). A page
+/// not readable reads as zeros.
+fn title_bytes_up(start: u64, into: &mut [u8]) {
+    if !crate::host::read_title(start as *const u8, into) {
+        into.fill(0);
+    }
+}
+
+/// Behind stores into a copy's mapped buffer, which are write-combined:
+/// they leave the processor's buffers before this returns.
+fn fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a store fence; every x86-64 processor has it.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+}
+
+/// `LARP_UPLOADS_DIRECT`: which copies whose bytes go up from title memory
+/// at a title event are made in card memory the CPU maps and written
+/// there at the event, with nothing of them on the copy queue
+/// ([`Shadow::up_data`]). Unset or anything else: buffer objects' and
+/// taken buffers' ([`DIRECT_TAKEN`]); `objects`: buffer objects' alone
+/// ([`DIRECT_OBJECTS`]); `0` or `off`: none, all through the copy queue as
+/// before. Readback objects' and the pieces' are not among them.
+///
+/// Why it is the same bytes for the card: an upload's bytes are read from
+/// title memory at the same event, under the same lock and in the same
+/// order; what changes is when they are in the card's buffer, at the event
+/// and not when the copy queue runs the copy sent with the next
+/// submission. That copy was ordered behind no earlier list either
+/// (`crate::queues`' words on the copy queue; `crate::host`
+/// `small_and_heap_send`: the title keeps lists still to run from
+/// depending on those bytes as they were).
+pub(crate) fn uploads_direct() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let which = uploads_direct_of(std::env::var_os("LARP_UPLOADS_DIRECT").as_deref().and_then(|v| v.to_str()));
+        tracing::info!(
+            "perf: buffer objects' and taken buffers' bytes written straight into card buffers the CPU maps \
+             (LARP_UPLOADS_DIRECT): {}",
+            ["off", "buffer objects", "buffer objects and taken buffers"][which as usize]
+        );
+        which
+    })
+}
+
+/// [`uploads_direct`] for the variable's value.
+fn uploads_direct_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => 0,
+        Some(v) if v.eq_ignore_ascii_case("objects") => DIRECT_OBJECTS,
+        _ => DIRECT_TAKEN,
+    }
+}
+
+/// [`uploads_direct`]: buffer objects' copies.
+const DIRECT_OBJECTS: u8 = 1;
+/// [`uploads_direct`]: and taken buffers' that are no readback object's.
+const DIRECT_TAKEN: u8 = 2;
+
+/// Since the last frame line: uploads written straight into their copy's
+/// buffer ([`Shadow::up_data`]) and their bytes, of buffer objects, then
+/// of taken buffers.
+static DIRECT_UPLOADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the last frame line, with `LARP_CARD_TIMES`: microseconds
+/// [`OWNED_SENDS`] was held by uploads' reads of title memory (into upload
+/// memory or into the copy's buffer).
+static UPLOADS_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a copy was made mapped for its uploads ([`Shadow::up_data`]).
+static DIRECT_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With copies mapped for their uploads, ahead of a submission's lists: an
+/// upload under way on another thread has written its bytes when this
+/// returns (it writes under [`OWNED_SENDS`]), as the take of queued
+/// uploads ([`owned_sends`]) waited on that lock for one that was
+/// queueing. Nothing where no copy is so mapped.
+pub(crate) fn uploads_landed() {
+    if DIRECT_MADE.load(Ordering::Acquire) {
+        drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// With `LARP_CARD_TIMES`, for the frame line: the uploads written
+/// straight into their copies since the last one, per frame, and how long
+/// uploads held their lock (either way of sending them).
+pub(crate) fn uploads_line(frames: f64) {
+    let c: [u64; 4] = std::array::from_fn(|i| DIRECT_UPLOADS[i].swap(0, Ordering::Relaxed));
+    let held = UPLOADS_US.swap(0, Ordering::Relaxed);
+    if !crate::cardzones::times() {
+        return;
+    }
+    tracing::info!(
+        "buffer objects' and taken buffers' uploads (LARP_CARD_TIMES), per frame: written straight into their card \
+         buffers (LARP_UPLOADS_DIRECT) {:.1} of buffer objects ({:.2} MB), {:.1} of taken buffers ({:.2} MB); the uploads' \
+         lock held by all of them, those queued for the copy queue too, {:.0} microseconds",
+        c[0] as f64 / frames,
+        c[1] as f64 / 1e6 / frames,
+        c[2] as f64 / frames,
+        c[3] as f64 / 1e6 / frames,
+        held as f64 / frames,
+    );
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4606,7 +4783,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(copy.len, !copy.up_data.is_null(), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -5250,5 +5427,93 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod uploads_direct_tests {
+    use super::{DIRECT_OBJECTS, DIRECT_TAKEN, fence, title_bytes_up, uploads_direct_of};
+
+    #[test]
+    fn the_switch_names_which_copies_are_written_direct() {
+        for v in [None, Some("1"), Some("on"), Some(""), Some("taken")] {
+            assert_eq!(uploads_direct_of(v), DIRECT_TAKEN, "{v:?}");
+        }
+        for v in ["objects", "Objects", " objects "] {
+            assert_eq!(uploads_direct_of(Some(v)), DIRECT_OBJECTS, "{v:?}");
+        }
+        for v in ["0", "off", "OFF", " 0\r\n"] {
+            assert_eq!(uploads_direct_of(Some(v)), 0, "{v:?}");
+        }
+    }
+
+    /// The direct uploads against the queued ones, with no card: copies of
+    /// several lengths over one title memory the title goes on writing.
+    /// Queued, an upload's bytes are taken whole at its event into upload
+    /// memory and copied over the copy's buffer at the next submission, in
+    /// the order of the events; direct, they are written into the buffer at
+    /// the event ([`title_bytes_up`], as `owned_upload_held` does either
+    /// way). What the card wrote into a buffer since its last upload (a
+    /// taken buffer's shaders) lies in both. At every submission each
+    /// copy's two buffers hold the same bytes.
+    #[test]
+    fn direct_uploads_leave_the_card_buffers_as_the_queued_copies_do() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // (start in title memory, length): apart, of lengths off any grid.
+        let copies: [(usize, usize); 5] = [(0, 4096), (5000, 70_001), (80_000, 13), (90_000, 262_144), (360_000, 1)];
+        const LEN: usize = 400_000;
+        let mut title: Vec<u8> = (0..LEN).map(|_| next() as u8).collect();
+        let mut queued_card: Vec<Vec<u8>> = copies.iter().map(|&(_, len)| vec![0u8; len]).collect();
+        let mut direct_card = queued_card.clone();
+        // (copy, its bytes as taken at the event), in the order taken.
+        let mut waiting: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut uploads = 0;
+        for step in 0..3000 {
+            // The title writes a stretch of its memory.
+            let at = next() as usize % LEN;
+            let n = (1 + next() as usize % 900).min(LEN - at);
+            for byte in &mut title[at..at + n] {
+                *byte = next() as u8;
+            }
+            match next() % 4 {
+                // An event of a copy's bytes (a write lock's close, a first
+                // use): the whole copy goes up.
+                0 | 1 => {
+                    let c = next() as usize % copies.len();
+                    let (start, len) = copies[c];
+                    let address = title.as_ptr() as u64 + start as u64;
+                    let mut taken = vec![0u8; len];
+                    title_bytes_up(address, &mut taken);
+                    waiting.push((c, taken));
+                    title_bytes_up(address, &mut direct_card[c]);
+                    fence();
+                    uploads += 1;
+                }
+                // The card writes into a copy with no upload waiting (the
+                // title orders its writes and the card's): in both.
+                2 => {
+                    let c = next() as usize % copies.len();
+                    if waiting.iter().all(|&(w, _)| w != c) {
+                        let at = next() as usize % copies[c].1;
+                        (queued_card[c][at], direct_card[c][at]) = (0xC4, 0xC4);
+                    }
+                }
+                _ => {}
+            }
+            // A submission: the queued copies go in, in order.
+            if step % 5 == 0 {
+                for (c, bytes) in waiting.drain(..) {
+                    queued_card[c].copy_from_slice(&bytes);
+                }
+                assert!(direct_card == queued_card, "at step {step}");
+            }
+        }
+        assert!(uploads > 1000);
     }
 }
