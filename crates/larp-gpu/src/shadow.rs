@@ -4106,10 +4106,11 @@ fn fence() {
 /// `LARP_UPLOADS_DIRECT`: which copies whose bytes go up from title memory
 /// at a title event are made in card memory the CPU maps and written
 /// there at the event, with nothing of them on the copy queue
-/// ([`Shadow::up_data`]). Unset or anything else: buffer objects' and
-/// taken buffers' ([`DIRECT_TAKEN`]); `objects`: buffer objects' alone
-/// ([`DIRECT_OBJECTS`]); `0` or `off`: none, all through the copy queue as
-/// before. Readback objects' and the pieces' are not among them.
+/// ([`Shadow::up_data`]). `0` or `off`: none, all through the copy queue
+/// as before; `objects`: buffer objects' alone ([`DIRECT_OBJECTS`]); any
+/// other value: buffer objects' and taken buffers' ([`DIRECT_TAKEN`]).
+/// Unset: [`DIRECT_UNSET`]. Readback objects' and the pieces' are not
+/// among them.
 ///
 /// Why it is the same bytes for the card: an upload's bytes are read from
 /// title memory at the same event, under the same lock and in the same
@@ -4135,11 +4136,17 @@ pub(crate) fn uploads_direct() -> u8 {
 /// [`uploads_direct`] for the variable's value.
 fn uploads_direct_of(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
+        None => DIRECT_UNSET,
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => 0,
         Some(v) if v.eq_ignore_ascii_case("objects") => DIRECT_OBJECTS,
-        _ => DIRECT_TAKEN,
+        Some(_) => DIRECT_TAKEN,
     }
 }
+
+/// [`uploads_direct`] with the variable unset: off. No test of the path
+/// has run on a host device yet (`crate::host` `mapped_buffer_tests`), nor
+/// the title with it.
+const DIRECT_UNSET: u8 = 0;
 
 /// [`uploads_direct`]: buffer objects' copies.
 const DIRECT_OBJECTS: u8 = 1;
@@ -5432,12 +5439,12 @@ mod grid_start_tests {
 
 #[cfg(test)]
 mod uploads_direct_tests {
-    use super::{DIRECT_OBJECTS, DIRECT_TAKEN, fence, title_bytes_up, uploads_direct_of};
+    use super::{DIRECT_OBJECTS, DIRECT_TAKEN, DIRECT_UNSET, fence, title_bytes_up, uploads_direct_of};
 
     #[test]
     fn the_switch_names_which_copies_are_written_direct() {
-        for v in [None, Some("1"), Some("on"), Some(""), Some("taken")] {
-            assert_eq!(uploads_direct_of(v), DIRECT_TAKEN, "{v:?}");
+        for v in ["1", "on", "", "taken"] {
+            assert_eq!(uploads_direct_of(Some(v)), DIRECT_TAKEN, "{v:?}");
         }
         for v in ["objects", "Objects", " objects "] {
             assert_eq!(uploads_direct_of(Some(v)), DIRECT_OBJECTS, "{v:?}");
@@ -5445,6 +5452,7 @@ mod uploads_direct_tests {
         for v in ["0", "off", "OFF", " 0\r\n"] {
             assert_eq!(uploads_direct_of(Some(v)), 0, "{v:?}");
         }
+        assert_eq!(uploads_direct_of(None), DIRECT_UNSET);
     }
 
     /// The direct uploads against the queued ones, with no card: copies of

@@ -2739,3 +2739,390 @@ Sin comprobar:
   (`cargo test -p larp-gpu --lib -- --ignored --test-threads=1 bytes_written_into_the_mapped_card_heap_are_the_ones_the_card_reads`).
   Si el heap no se puede hacer, la capa sigue por la cola de copia.
 - Lo que tardan las escrituras por el bus (punto 5).
+
+## Fase 13: lo que queda en la cola de copia, y de quién es el tiempo en que la tarjeta no tiene nada
+
+Encargo: seguir quitando tiempo en que la tarjeta no ejecuta listas y
+ordenar lo que queda por ganancia. **No se tocó `crates/larp-shader/src`:
+nadie retraduce por esta fase.** Entran tres líneas nuevas de medida
+(activas con `LARP_CARD_TIMES`) y un camino nuevo para dos clases de
+copias que queda **apagado por defecto** porque sus pruebas no se han
+podido ejecutar: sin poner nada, lo que se graba, se envía y se presenta
+es lo mismo que en la fase 12.
+
+### La medición de partida (la de después de la fase 12)
+
+PC de Linux (RX 9060 XT, RADV, vkd3d-proton, Series S, FSR en `quality`:
+1712x960 internos, antes `balanced`; por eso los fps no se comparan con
+los de la fase 12, los milisegundos de procesador sí). Sesión del 7 dic
+05:12-05:17 UTC, build `6b84b8b`, `LARP_CARD_TIMES=1`,
+`LARP_HEAP_FEED_DIRECT` activo. Log guardado en ese PC:
+`~/.local/share/larp/play-cardtimes-20261207.log`. Por frame:
+
+| Momento | 05:14:54 | 05:17:37 |
+|---|---|---|
+| draws, fps (`host:`) | 2.924, 40,2 | 7.144, 30,1 |
+| tiempo entre presents (`frame costs`) | 24,5 ms | 31,7 ms |
+| `graphics queue` (suma de los tramos con trabajo) | 18,91 ms | 24,84 ms |
+| `between lists` (no entra en esa suma) | 5,59 ms | 6,77 ms |
+| `... a submission not yet sent` | 2,70 ms en 1,7 tramos | 3,53 ms en 1,6 (el mayor 10,2) |
+| `... sent and not begun` | 2,20 ms en 14,2 | 2,45 ms en 15,3 |
+| de eso `behind a wait for the copy queue` | 1,58 ms en 6,9 | 1,40 ms en 6,7 |
+| de eso `no wait put on the queue` | 0,62 ms en 7,3 | 1,05 ms en 8,6 |
+| `... lists of one submission` | 0,69 ms | 0,79 ms |
+| `submissions by stage`: total | 4,5 ms | 6,4 ms |
+| de eso `texture sends` | 1,50 ms | 3,15 ms |
+| `the title's ExecuteCommandLists` | 5,3 ms | 7,1 ms |
+| `the card had work of ours queued` | 22,0 ms (90 %) | 28,3 ms (89 %) |
+| cola de copia: objetos / tomados / piezas | — | 69,9 copias (16,37 MB) / 8,0 (4,37) / 52,9 (1,48); 6,5 listas; 6,5 envíos detrás, los 6,5 sin alcanzar |
+| anuncios del heap: cerrojo | — | 8.764 tramos, 28,9 MB, 4.873 µs sumados |
+
+Dos lecturas de esa tabla que cambian lo que se creía:
+
+- **La suma de la cola no incluye los huecos.** `cardzones.rs`, `report`
+  (907): `queues[queue]` suma solo los tramos entre marcas; los huecos
+  (`between`, 849) se añaden a la lista de los cuarenta más pesados, no a
+  la suma. 24,84 + 6,77 = 31,6 ms, que es el frame (31,7); 18,91 + 5,59 =
+  24,5, que es el frame (24,5). **El trabajo de la tarjeta por frame son
+  24,8 ms a 7.100 draws y 18,9 ms a 2.900, no unos 17**, y el frame es
+  exactamente trabajo más huecos: la tarjeta es la línea de tiempo del
+  frame.
+- **Los «after ...» no son huecos aparte.** `between lists: a list the
+  queue had and not begun, after layer: copies back behind the lists`
+  (1,05 / 0,66 ms) sale de `gaps.after` (`cardzones.rs:883`): es el mismo
+  tiempo de `lists of one submission` y `sent and not begun`, repartido
+  por el último trabajo que hubo antes del hueco. «copies back behind the
+  lists» es la última lista de un envío, así que lo que hay detrás de ella
+  es la espera por el envío siguiente. No hay nada que quitar ahí que no
+  esté ya en las otras filas. Tampoco `the lists' read-backs of their
+  timestamps` (0,51-0,56 ms): es lo que cuesta medir con
+  `LARP_CARD_TIMES`, dentro de `lists of one submission`; sin la variable
+  no está.
+
+### Punto 1: la espera por la cola de copia
+
+**Qué se leyó.**
+
+- `host.rs`, `small_and_heap_send` (6931): junta las copias de piezas, de
+  objetos y buffers tomados (`shadow::owned_sends`) y del heap y las manda
+  por `copy_send_refs` (7204) a la cola de copia; los objetos de lectura
+  de vuelta («readback») se separan y van por la cola gráfica, ordenados.
+  `behind_copies` (7346), llamada desde `Host::submit` antes de las listas
+  (10073): si se mandó algo a la cola de copia desde la última señal,
+  señala su valla y pone un `Wait` en la cola del envío. **No sabe qué
+  leen las listas**: el comentario de la llamada dice «the lists may read
+  what any of them copies».
+- Por qué un envío no puede saltarse la espera: lo que una lista lee por
+  vistas elegidas de un heap no se sigue por vuelo (`queues.rs:38-41`,
+  «a flight may read it through a view picked from a heap (not
+  tracked)», y 52-54). No hay con qué decidir que un envío no lee una copia. No se
+  hizo.
+- `shadow.rs`: el objeto sube entero en cada cierre de un cerrojo de
+  escritura (`object_written`, 3741), el buffer tomado igual
+  (`taken_written`, 3764), y en el primer uso (`lookup`,
+  `first_sends`, 3933); también al enviar una lista que lo usó con el
+  cerrojo abierto (`host.rs`, antes de `SmallSend`). Los bytes se leen de
+  la memoria del título a memoria de subida bajo `OWNED_SENDS`
+  (`owned_upload_held`, 4009) y la copia se encola para el envío
+  siguiente. La copia del objeto es un buffer «committed» de acceso no
+  ordenado (`uploaded_copy`, 2247); la del tomado, uno de
+  `owned_title_buffer` (`owned_copy`, 2034), salvo los del pool de alias,
+  que van colocados en su heap (`poolheap.rs`).
+- Qué garantiza hoy el orden: `queues.rs:8-13` y el comentario de
+  `small_and_heap_send` («a buffer object no shader writes (it leaves the
+  class otherwise), and a taken ring member is written by the CPU again
+  only once the lists of its last use are behind the title's latency
+  limit»). La cola de copia no se ordena detrás de ninguna lista
+  anterior.
+- Las piezas (`pieces.rs:38`, `sparse.rs:5`): trozos de un buffer
+  **reservado** (`CreateReservedResource`), con su memoria mapeada por
+  mosaicos. Un recurso reservado no se puede mapear en la CPU; **las
+  piezas se quedan en la cola de copia.**
+- vkd3d-proton `16ff748`, `libs/vkd3d/memory.c:2206-2216`
+  (`vkd3d_memory_info_allow_suballocate`) y `vkd3d_private.h:333,804`: un
+  buffer «committed» de menos de 2 MiB se corta de un bloque de 16 MiB sea
+  cual sea su tipo de heap. Miles de copias pequeñas en `GPU_UPLOAD` no
+  son un mapeo cada una bajo Proton. En Windows cada buffer mapeado es un
+  mapeo propio; no se midió cuántos objetos viven a la vez (el contador
+  `UPLOADED_LIVE` solo se dice en builds de diagnóstico).
+
+**Qué se cambió.**
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| **Subidas directas.** La copia de un objeto de buffer y la de un buffer tomado que no es de lectura de vuelta ni del pool de alias se hacen en un heap `D3D12_HEAP_TYPE_GPU_UPLOAD` y quedan mapeadas (`Host::mapped_uav_buffer`, `host.rs:15185`; no usa los heaps de NVAPI, que son uno por buffer). Cada subida lee la memoria del título **directamente en el buffer de la copia**, bajo el mismo cerrojo y en el mismo orden que antes, seguida de un `sfence` (`shadow.rs`, `owned_upload`, 3960; `owned_upload_held`, 4009). De esas dos clases ya no hay memoria de subida, ni copia, ni nada en la cola de copia. Antes de enviar las listas, el envío toma y suelta el cerrojo (`uploads_landed`, 4174; `host.rs:10020`): una subida a medias en otro hilo termina antes. Si el host no tiene esos heaps, o uno no se puede hacer o mapear (un `WARN host buffers: no unordered-access buffer in the card's memory that the CPU maps`, una vez, y no se vuelve a intentar), la copia se hace como antes y va por la cola de copia | `LARP_UPLOADS_DIRECT` (**apagado por defecto**; `1`: objetos y tomados; `objects`: solo objetos; `0`/`off` o sin poner: como antes) | abajo: **nada ejecutado** | «Qué comparar» |
+| Línea con `LARP_CARD_TIMES`: `buffer objects' and taken buffers' uploads (LARP_CARD_TIMES), per frame: written straight into their card buffers ... N of buffer objects (X MB), M of taken buffers (Y MB); the uploads' lock held by all of them, those queued for the copy queue too, T microseconds` | con `LARP_CARD_TIMES` | compila | Es el coste que puede subir (escribir por el bus); con `LARP_UPLOADS_DIRECT=0` la misma línea da el valor anterior |
+
+**Por qué es el mismo resultado.** Los bytes son los mismos y se toman en
+el mismo suceso. Con el interruptor puesto cambia cuándo están en la tarjeta: antes, cuando la cola
+de copia ejecutaba la copia mandada con el envío siguiente; ahora, al
+volver el suceso. Las listas ya enviadas que aún no han corrido los ven
+antes; eso ya podía pasar (la cola de copia no se ordena detrás de la
+gráfica) y es el orden de la consola. Es el mismo argumento de la fase
+12, con la misma salvedad: **ninguna prueba sin el juego puede decir que
+el título no tenga una lista pendiente que dependa de los bytes viejos
+durante los milisegundos que ahora se adelantan.** Si con `=1` aparece
+geometría, agua o iluminación corrupta que antes no estaba:
+`LARP_UPLOADS_DIRECT=objects` (deja fuera los buffers tomados, que son los
+que también escriben los shaders) y luego quitarla, y decir con cuál
+desaparece.
+
+**Por qué apagado por defecto.** La regla del fork pide, para activar
+algo por defecto, una prueba ejecutada que ejerza el camino nuevo y dé lo
+mismo que el viejo. Las pruebas están escritas (abajo) pero **no se ha
+ejecutado ninguna**: la sesión del PC de Linux dejó de responder antes de
+compilar, y la de Windows no se pudo usar desde esta fase. El camino del
+heap (fase 12) sí se probó en el dispositivo antes de activarse; este no.
+Pasar a activo es cambiar `DIRECT_UNSET` en `shadow.rs` cuando las tres
+pruebas pasen en un dispositivo real y una sesión de juego con
+`LARP_UPLOADS_DIRECT="1"` en `linux.env` no muestre nada raro.
+
+**Ganancia esperada, sin inflar.** De los 1,40 ms de `behind a wait for
+the copy queue`, 0,90 están en 1,6 envíos que llegaron con la cola vacía
+(0,56 ms cada uno) y 0,50 en 5,6 enviados antes (0,09 cada uno). Los
+envíos **sin** espera cuestan casi lo mismo: 0,40 ms cada uno de los que
+llegan con la cola vacía y 0,095 cada uno de los demás (línea `the time
+submissions stood sent and not begun`). Lo atribuible a la espera es
+entonces del orden de 0,3 ms por frame, 0,9 como mucho, más lo que baje
+`small and heap sends` (0,52 ms: quedan 53 copias de 131). Y la espera no
+desaparece: las piezas siguen. Es una ganancia pequeña; se escribió
+porque es comprobable y quita 20,7 de los 22,2 MB por frame de la cola de
+copia.
+
+### Punto 2: «a submission not yet sent»
+
+**Qué se leyó.** `Host::submit` (`host.rs:9650`) hace todo bajo el cerrojo
+de envíos, en el hilo del título que llama: plan, comprobación contra
+vuelos, barrido, vistas que esperaban (`make_waiting`) y subidas a objetos
+de textura (`object_send`, 7748), pregunta al diario, pasos y preludios de
+cada lista, vaciado, instantáneas, piezas, texturas (`texture_send`, 7423:
+`mips_send` 7596, `texture_drain` 7473, las vistas «due» y las que acaban
+su espera), subidas pequeñas, `card_before`, y al final el
+`ExecuteCommandLists` de las listas. Los envíos propios de la capa
+(texturas, copias de tarjeta) ya salen a la cola gráfica según se graban,
+antes que las listas: eso ya adelanta lo que se puede sin cambiar el orden.
+`texture_drain` crea en ese hilo las texturas del host que aún no existen
+(`h.texture(Maker::Drain)`, 7499) y `mips_send` mira la memoria de la
+tarjeta una vez por envío (`crate::mips::submission()`).
+
+**Qué no se sabía, y por qué no entra ninguna optimización aquí.** La
+tarjeta se queda sin nada 1,6 veces por frame, 2,2 ms cada vez de media y
+hasta 10. El log no decía si en ese rato el hilo que envía estaba dentro
+de `Host::submit` (tiempo de la capa: se puede acortar) o aún no había
+pedido el envío (tiempo del título grabando, o de la capa fuera de un
+envío). Ningún hilo del proceso llega al tiempo del frame en procesador
+(el más cargado, 14,4 ms de 31,7; «presenting» 7,3), así que no hay un
+hilo saturado que señalar. Reordenar `texture_send` o sacarlo del camino
+crítico toca estados de texturas que dependen de lo enviado hasta ese
+momento (`crate::barriers::bracket`, las retenciones de `texevents`): a
+ciegas no. Entra la medida que lo decide:
+
+| Cambio | Interruptor | Comprobado |
+|---|---|---|
+| Línea `the time the graphics queue had nothing to run before a submission was sent (LARP_CARD_TIMES), per frame over N frames, by where the thread that sent it was meanwhile (...): <etapa> X ms, ..., before its submission began Y ms`: el hueco `a submission not yet sent` repartido entre las etapas del envío que lo cerró (las 17 de `submissions by stage`) y el tiempo anterior a que ese envío empezara. Cada etapa se anota también con el reloj de la cola gráfica (`cardzones::stage`, 524, desde `submitzones::timed`), leído contra el nuestro una vez por envío; el envío lleva las etapas hasta el momento de mandarse (`Sending::prep`) y al aterrizar sus listas `unsent_by` (822) reparte el hueco | `LARP_CARD_TIMES` (y `LARP_FRAME_COSTS` distinto de `0`, que es quien cronometra las etapas). Un `GetClockCalibration` más por envío | `cardzones::tests::an_empty_queues_time_goes_to_where_the_sender_was` |
+| Línea `the submissions' texture sends by part (LARP_CARD_TIMES), per frame: the mip handles' look and copies X ms, the texture events' drain (...) Y ms, slots that were due Z ms, slots whose linger ended W ms` (`host.rs`, `texture_send_line`, 217) | `LARP_CARD_TIMES`. Cuatro lecturas de reloj por envío | compila |
+| Línea `the card's time by class of work (LARP_CARD_TIMES), per frame ..., both queues: draws X ms, dispatches Y ms, the layer's own lists Z ms, lists' starts before a draw or dispatch W ms` (`cardzones.rs`, `class_of`, 1063) | `LARP_CARD_TIMES` | `cardzones::tests::marks_go_to_their_class` |
+
+Cómo leer la primera en la siguiente sesión: si manda `before its
+submission began`, la tarjeta espera al título (o a la capa grabando en
+sus hilos: el coste por llamada de `list state and draws`), y acortar
+`Host::submit` no la llena; si manda una etapa (lo esperable por tamaño es
+`texture sends`), esa etapa es el siguiente objetivo y la segunda línea
+dice cuál de sus cuatro partes.
+
+### Punto 3: «copies back behind the lists» y el cerrojo de la alimentación
+
+- «copies back behind the lists» como hueco no existe aparte (arriba). La
+  lista en sí cuesta 0,24-0,25 ms de tarjeta por frame en 6-7 listas.
+- El cerrojo de la alimentación directa: 4.873 µs sumados para 8.764
+  tramos y 28,9 MB (0,56 µs por tramo; unos 5,9 GB/s con el cerrojo
+  tomado: es el tiempo de tenerlo, no el de esperarlo). Lo
+  pagan los hilos del título que anuncian, no el hilo que envía. No hay
+  valor del camino anterior: la línea es de la fase 12. **No se tocó**:
+  sin la sesión con `LARP_HEAP_FEED_DIRECT=0` en la misma escena no se
+  sabe si escribir por el bus cuesta más o menos que escribir en memoria
+  de subida, y nada indica contención (no se mide la espera). El `sfence`
+  por tramo no se puede llevar al envío: solo vacía los búferes del
+  procesador que lo ejecuta, y el que escribe es otro hilo.
+
+### Punto 4: cómo medir `LARP_RADV_TRANSFER_QUEUE=1`
+
+No se activa por defecto (`RADV_EXPERIMENTAL=transfer_queue` es un
+interruptor experimental del driver; `linux/run.sh:252`). Qué hace, por
+el código: vkd3d-proton pone la cola de copia en una familia de solo
+transferencia si el driver la expone y si no en la de cómputo
+(`libs/vkd3d/device.c:3138-3142`); la espera de la cola gráfica por su
+valla es un semáforo en su siguiente `vkQueueSubmit`
+(`command.c:25033-25091`). No se leyó RADV.
+
+Con `LARP_UPLOADS_DIRECT=1` la cola de copia solo lleva las piezas (1,5 MB
+por frame) y lo esperable es poco; sin ella lleva 22 MB. Para medirlo:
+
+1. Misma escena (más de 6.500 draws), dos minutos, sin la variable; guardar
+   `play.log`.
+2. Añadir `LARP_RADV_TRANSFER_QUEUE="1"` a `~/.config/larp/linux.env`,
+   arrancar, comprobar con el juego abierto que llegó
+   (`tr '\0' '\n' < /proc/$(pgrep -f larp.exe | head -1)/environ | grep RADV_EXPERIMENTAL`),
+   misma escena, dos minutos.
+3. Comparar: `between lists: a submission sent and not begun, behind a
+   wait for the copy queue` y su parte «before a submission sent under 1
+   ms ...» en `the time submissions stood sent and not begun`; `host
+   submissions put behind it N, of them M it had not reached` en `the copy
+   queue per frame`; `host: N fps`; y `times between presents over the
+   run` (p50, p99).
+4. Si hay un cuelgue, imagen corrupta o un `WARN`/`ERROR` nuevo: quitar la
+   línea. Para ver lo que hace con la cola de copia cargada como antes de
+   la fase 12 (donde upstream midió su «~2x»), repetir los dos pasos con
+   `LARP_HEAP_FEED_DIRECT="0"`.
+
+### Punto 5: el reparto del trabajo de la tarjeta
+
+De la línea `the card's time by what ran` de las 05:17:37 (7.144 draws,
+frame de 31,7 ms). La línea solo nombra los cuarenta más pesados de 1.796
+clases y los treinta programas de píxel más pesados de 879: **el reparto
+entre draws y cómputo no se puede cerrar con ella**; la línea nueva `by
+class of work` lo dará. Lo que sí dice:
+
+| Parte | ms por frame | De dónde sale |
+|---|---|---|
+| Huecos (`between lists`) | 6,77 | no enviado 3,53; enviado y no empezado 2,45; entre listas de un envío 0,79 (0,56 de ello leer los timestamps: medida) |
+| Listas propias de la capa, nombradas | 3,40 | FSR 0,99; estructuras de trazado de rayos 0,94; subidas a objetos de textura 0,62; texturas de profundidad y sus gemelas 0,40; copias de vuelta 0,25; copias de los mip 0,20 |
+| Cómputo del título, los 17 programas nombrados | 5,64 | de 0,92 a 0,18 cada uno |
+| Draws, los 30 programas de píxel más pesados de 879 | 3,83 | de 0,43 a 0,06 cada uno |
+| Comienzos de lista | 0,17 | |
+| **Sin nombrar en la línea** | 11,80 | los otros 849 programas de draws, el cómputo de menos de 0,17 ms y las listas de la capa más ligeras |
+| Total de trabajo | 24,84 | `graphics queue` |
+
+A 2.924 draws: trabajo 18,91 ms, huecos 5,59.
+
+Qué se puede afirmar: quitando **todos** los huecos el frame de 7.100
+draws bajaría de 31,7 a 24,8 ms (40 fps) y el de 2.900 de 24,5 a 18,9 (53
+fps); eso es el techo de todo lo que queda de esta línea de trabajo, y los
+huecos no se van a cero (15 envíos por frame a 0,1 ms cada uno son 1,5
+ms que pone el host). A partir de ahí el límite es el trabajo: de los
+24,8 ms, al menos 3,4 son listas de la capa (el escalador FSR 0,99 y las
+estructuras de trazado de rayos 0,94; las subidas a objetos de textura,
+0,62 ms en 2,6 listas por frame; las texturas de profundidad gemelas,
+0,40) y el resto, unos
+21 ms, es el render del título a 1712x960 en esa tarjeta por
+vkd3d-proton y RADV. **Un tramo llega hasta la marca siguiente**, así que
+los draws y el cómputo llevan dentro los clears, copias y barreras que el
+título graba detrás.
+
+### Comprobado, y dónde
+
+Commits `47083f9` (subidas directas), `b1c94db` (el hueco por etapa y las
+sumas por clase), `a45c13d` (las partes de `texture sends`).
+
+- Aquí: `tools/check-windows.sh` (el aviso de siempre, ninguno nuevo;
+  `clippy -p larp-gpu`: 57 avisos antes y después) y `cargo test -p
+  larp-shader -p larp-formats -p larp-core`.
+- **PC de Linux: nada.** La sesión de ese PC respondió a la lectura del
+  log (05:23 UTC) y después su proceso terminó (`host_exit`, 05:27 UTC);
+  la petición de compilar y pasar las pruebas quedó en cola sin
+  respuesta. **Ninguna prueba de `larp-gpu` de esta fase se ha
+  ejecutado**: `larp-gpu` solo se enlaza para Windows.
+- Windows: sin ejecutar nada.
+
+Lo que hay que ejecutar antes de poner `LARP_UPLOADS_DIRECT` (en cualquiera de los dos PCs; en
+Linux con el exe de pruebas de `cargo xwin test -p larp-gpu --lib
+--no-run` y `umu-run`, como en la fase 12):
+
+- `shadow::uploads_direct_tests` (2): los valores del interruptor, y 3.000
+  pasos de subidas de cinco copias sobre una memoria «del título» que se
+  sigue escribiendo, directas contra encoladas, iguales en cada envío.
+- `cardzones::tests` (2).
+- `--ignored --test-threads=1 bytes_written_into_mapped_card_buffers_are_the_ones_the_card_reads`
+  (dispositivo real): las dos clases de buffer en tres tamaños (64 KiB,
+  320 KiB, 3 MiB) salen a cero, la tarjeta lee lo que la CPU escribió y lo
+  que escribió encima, y una copia de la tarjeta dentro de uno queda entre
+  los bytes de la CPU. Debe decir `mapped card buffers tested: 6 of 6`; si
+  dice menos, ese host no hace esos buffers y la capa seguirá por la cola
+  de copia para ellos.
+
+### Qué comparar en la siguiente sesión (`LARP_CARD_TIMES=1` ya está puesto)
+
+En una escena de 6.500-7.500 draws, contra la columna de las 05:17. Sin
+tocar nada, la sesión siguiente ya da el punto 6, que es lo que decide la
+fase siguiente. Los puntos 1 a 5 son para una sesión con
+`LARP_UPLOADS_DIRECT="1"` en `~/.config/larp/linux.env`, **después** de
+pasar las pruebas de arriba:
+
+1. `perf: buffer objects' and taken buffers' bytes written straight into
+   card buffers the CPU maps (LARP_UPLOADS_DIRECT): buffer objects and
+   taken buffers` (sale en el primer uso de un objeto, no en el
+   arranque), y ningún `WARN host buffers: no unordered-access buffer in
+   the card's memory that the CPU maps`.
+2. `the copy queue per frame`: `of buffer objects` y `of taken buffers`
+   deben ser 0.0 (antes 69,9 y 8,0); `of pieces` como antes (52,9). Mirar
+   `lists` y `host submissions put behind it` (antes 6,5 y 6,5): cuántos
+   envíos siguen esperando por las piezas.
+3. `buffer objects' and taken buffers' uploads`: unas 70 y 8 por frame,
+   unos 16 y 4 MB, y los microsegundos del cerrojo. El valor anterior es
+   el de la misma línea en la sesión sin la variable (dirá 0.0 subidas
+   directas y el cerrojo de las encoladas).
+4. `between lists: a submission sent and not begun, behind a wait for the
+   copy queue` (antes 1,40 ms) y la línea `the time submissions stood sent
+   and not begun`. Se espera una bajada de 0,3-0,9 ms.
+5. `submissions by stage`: `small and heap sends` (antes 0,52 ms).
+6. Las tres líneas nuevas: `the time the graphics queue had nothing to run
+   before a submission was sent`, `the submissions' texture sends by
+   part`, `the card's time by class of work`. **Son lo que decide la fase
+   siguiente**: mandarlas enteras.
+7. `host: N fps` y la imagen: geometría, agua, pieles, sombras, luces.
+
+### No se hizo, y por qué
+
+- **Que los envíos que no leen esas copias no esperen**: no se sabe qué
+  lee un envío (`queues.rs:38-41`).
+- **Las piezas directas**: son trozos de buffers reservados, que no se
+  mapean (`sparse.rs:5`). Un segundo buffer colocado sobre el mismo heap
+  para mapearlo sería memoria solapada entre un recurso reservado y uno
+  colocado, que nada en el repo hace ni prueba.
+- **Los objetos de lectura de vuelta directos**: van por la cola gráfica
+  detrás de los vuelos de cómputo a propósito (`small_and_heap_send`: «no
+  rule of the title's read so far orders a CPU write into it against
+  that»).
+- **Las copias que quedan, como preludio en la cola gráfica** (quitaría la
+  espera entre colas): mete su tiempo en la cola gráfica y la espera vale
+  unos 0,3 ms; no compensa sin medir lo que queda tras este cambio.
+- **Juntar los envíos propios de la capa con las listas en un solo
+  `ExecuteCommandLists`** (cada envío cuesta ~0,1 ms hasta que empieza):
+  esos envíos salen antes a propósito, para que la cola tenga trabajo
+  mientras se prepara el resto.
+- **Optimizar `texture_send`, o cualquier otra etapa, para `not yet
+  sent`**: sin saber si la tarjeta está vacía durante esa etapa (punto
+  2).
+- **El cerrojo de la alimentación**: sin valor anterior ni indicio de
+  contención (punto 3).
+- **`LARP_RADV_TRANSFER_QUEUE=1` por defecto**: experimental en Mesa
+  (punto 4).
+
+Sin comprobar:
+
+- Todo lo de esta fase con el título y en un dispositivo real: ni las
+  pruebas, ni la imagen, ni los tiempos, ni las líneas nuevas (las tres
+  líneas de medida sí están activas con `LARP_CARD_TIMES`: si alguna
+  saliera mal no cambia nada de lo que se envía; `LARP_CARD_TIMES=0` las
+  quita todas).
+- Windows (RTX 5070 Ti): que el driver de NVIDIA haga buffers
+  «committed» de acceso no ordenado en `GPU_UPLOAD`, también por
+  `CreateCommittedResource3`; la prueba del dispositivo lo dice, y si no,
+  la capa sigue por la cola de copia. Y cuántos mapeos son (uno por
+  objeto vivo).
+- Cuánto tarda crear esos buffers (el host los entrega a cero): la
+  creación ocurre en el primer uso de cada objeto, en un hilo que graba.
+
+### El siguiente objetivo, por ganancia
+
+1. `a submission not yet sent` (3,5 ms a 7.100 draws): con la línea
+   nueva, o acortar la etapa que mande (candidata `texture sends`, 3,15
+   ms) o constatar que es tiempo del título.
+2. `sent and not begun` (2,45 ms): unos 1,5 son 15 envíos a 0,1 ms; el
+   resto, los envíos que llegan con la cola vacía (0,4-0,56 ms cada
+   uno), que bajan si baja el punto 1.
+3. Las listas propias de la capa (3,4 ms): `uploads into texture objects`
+   0,62 ms y las texturas de profundidad gemelas 0,40 ms.
+4. Después, el render del título: unos 21 ms a 7.100 draws en esa
+   tarjeta y resolución; lo decide el camino Vulkan (`docs/vulkan.md`) o
+   la resolución interna.
