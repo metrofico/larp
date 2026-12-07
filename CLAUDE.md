@@ -76,6 +76,11 @@ Prohibido:
   `LARP_DXIL_SPIRV=/ruta/dxil-spirv cargo test -p larp-shader --test dxil_spirv -- --ignored`.
   Lo que falla y se acepta está en
   `crates/larp-shader/tests/dxil_spirv/known.txt`.
+- Cuánto abulta una traducción frente al programa de consola
+  (instrucciones por clase, DXIL y, con `dxil-spirv`, SPIR-V; necesita
+  `llvm-bcanalyzer`): `cargo run --release -p larp-shader --example
+  shader_cost -- --fixtures --opcodes`, o con rutas de archivos del
+  título en el PC donde están (`docs/fork.md`, fase 14).
 - Tocar cualquier archivo de `crates/larp-shader/src` cambia la clave de la
   caché de traducciones (`larp_shader::sources`): todos los usuarios
   recompilan sus shaders en el siguiente arranque. Las pruebas van en

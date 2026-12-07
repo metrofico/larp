@@ -3126,3 +3126,271 @@ Sin comprobar:
 4. Después, el render del título: unos 21 ms a 7.100 draws en esa
    tarjeta y resolución; lo decide el camino Vulkan (`docs/vulkan.md`) o
    la resolución interna.
+
+## Fase 14: cuánto trabajo de tarjeta añade la traducción de shaders (auditoría y medida)
+
+Encargo: decir con hechos si el DXIL que escribe el traductor hace trabajar
+de más a la tarjeta, dónde, y dejar un plan de reescritura ordenado; con la
+ampliación de mirar también la arquitectura (menos capas). **No se tocó
+`crates/larp-shader/src`: nadie retraduce por esta fase y la imagen es la
+misma.** Entra una herramienta de medida y este texto.
+
+**Lo que falta, dicho primero: los shaders reales no se midieron.** La
+sesión del PC de Linux («LinuxLarp») estuvo desconectada todo el rato
+(`connection_status: disconnected`, último turno a las 05:23 UTC; el
+encargo se le envió a las 06:02 y no lo recogió). Todos los números de
+abajo son de los programas de prueba del repo (`tests/dxil_spirv`): dicen
+cuánto cuesta cada instrucción y cada patrón, **no** cuánto pesa cada
+patrón en el título. Los comandos exactos para medirlo están en «Cómo
+medir los shaders reales».
+
+### La herramienta
+
+| Cambio | Interruptor | Comprobado |
+|---|---|---|
+| `cargo run --release -p larp-shader --example shader_cost -- [opciones] [rutas]` (`crates/larp-shader/examples/shader_cost/`). Por contenedor: instrucciones decodificadas del programa de consola por clase; instrucciones del DXIL emitido por tipo (binop, cast, select, phi, cada `dx.op` por nombre, las de 64 bits); con `--dxil-spirv` (o `LARP_DXIL_SPIRV`) las del SPIR-V que da el conversor de vkd3d-proton, y con `--spirv-opt` otra vez tras `spirv-opt -O`. Saca la proporción de «trabajo» por programa, percentiles, los peores, el histograma de opcodes de consola y de tipos de DXIL, y con `--fixtures --opcodes` lo que añade una instrucción de cada opcode. `--hash <16 dígitos>` elige programas por el nombre que les da el log. Solo imprime recuentos; los archivos temporales se borran | ninguno: es un ejemplo; la capa no lo ejecuta. Lee `LARP_SHADER_OPT` como el traductor | Aquí, sobre 729 programas de prueba. El contador de DXIL comprueba su propia numeración (cada llamada debe caer en una función: si no, se niega). `tools/check-windows.sh`, las pruebas de Linux y `dxil_spirv` (745 traducciones, las mismas) pasan |
+| `tests/dxil_spirv/fixtures.rs`: los programas de un opcode, el ensamblado y la línea de comandos del conversor salen de `dxil_spirv.rs` para que el ejemplo los comparta | — | La prueba convierte las mismas 745 traducciones |
+
+Qué se buscó antes: `larp translate` y `larp shader-info` cuentan
+instrucciones de consola y resultados, nada del DXIL; el módulo emitido es
+privado del crate. Para leer el DXIL: `llvm-dis` de LLVM 18 lo rechaza
+(«Invalid ABI alignment, i8 must be naturally aligned», por el data layout
+de DXIL); `llvm-bcanalyzer -dump` sí lo lee, y de sus registros se cuenta.
+El desensamblador de dxc no está en Linux.
+
+Límites de la medida: es **estática** (una instrucción en un bucle cuenta
+una vez, igual que una tras una rama que no se toma) y cuenta
+instrucciones, no tiempo. «Trabajo» excluye lo que ninguna tarjeta
+ejecuta: en consola `mov`, esperas y fin; en DXIL bitcast, phi,
+extractvalue, handles y saltos incondicionales. El SPIR-V cuenta como
+carga cada lectura del handle en el array «bindless», que NIR no ejecuta
+como carga: su columna de memoria está inflada (lo dice `spirv-opt`, que
+la baja de 9.496 a 5.372 sin tocar la aritmética).
+
+### 1. Cómo está hecho el traductor, y qué NO pasa
+
+Lo que se sospechaba y el código desmiente:
+
+- **No hay registros como memoria.** El IR es SSA uno a uno
+  (`ir.rs:1-12`: cada dword de registro es una variable, cada escritura un
+  valor nuevo, phis en las uniones) y el DXIL sale igual: cada dword un
+  `i32`, las operaciones de coma flotante con `bitcast`
+  (`emit/lower.rs:1-7`). No se emite ningún `alloca` (no hay ninguno en
+  `emit/`); memoria local solo para el LDS del título.
+- **El control de flujo se conserva.** `structure.rs:1-13`: el grafo
+  mantiene su forma; las máscaras de carriles pasan a booleanos por
+  carril y una rama sobre la máscara es una rama del carril. Solo lo que
+  no se puede probar queda como guarda (`if` por instrucción,
+  `lower.rs:5513`, `6054`).
+- **Hay optimizador propio y está activo.** `emit/bitcode/opt.rs:1-41`:
+  código muerto, plegado de constantes enteras e identidades, una
+  instrucción por valor (CSE por dominancia), hechos de rama, una lectura
+  por lugar dentro de un bloque, y lecturas de búferes que el programa no
+  puede cambiar subidas al bloque dominante. `LARP_SHADER_OPT`
+  (`emit/mod.rs:176-197`), por defecto todo. Medido: sin pasadas los 729
+  programas tienen 31.304 instrucciones de trabajo; con ellas 18.428
+  (−41 %).
+- **Un optimizador genérico detrás no recupera nada.** `spirv-opt -O`
+  sobre el SPIR-V de los 729: aritmética 18.242 → 18.205 (−0,2 %). Y el
+  código de consola ya viene optimizado por su compilador: lo que se
+  traduce uno a uno no tiene CSE ni código muerto que encontrar.
+- **La aritmética común es 1:1.** Lo que añade una instrucción (trabajo
+  DXIL): `v_add_f32`, `v_sub_f32`, `v_mul_f32`, `v_fma_f32`, `v_rcp_f32`,
+  `v_rsq_f32`, `v_sqrt_f32`, `v_floor_f32`, `v_cvt_*32*`, `v_and/or/xor`,
+  `v_add_nc_u32`, `v_mul_lo_u32`: **1**. `v_mad_f32`, `v_cndmask_b32`,
+  desplazamientos de 32 bits (el `and 31`), `v_max/min_u32`: 2.
+
+Lo que sí hace más trabajo que el original (coste por unidad medido en los
+programas de prueba; la frecuencia en el título, sin medir):
+
+| # | Patrón | Dónde | Coste medido (trabajo DXIL) |
+|---|---|---|---|
+| P1 | **Descriptor de una tabla**: el dword de usuario (`cbufferLoadLegacy`), dirección/32, lectura del dword de la lista de ranuras del host en un búfer raíz (`SLOT_TABLES`), bit «en el heap» y select, `UMin` contra el límite del heap, `createHandleFromHeap` + `annotateHandle`. Se hace una vez por bloque y la pasada de reutilización lo deja en una por dominancia | `lower.rs:9851` (`heap_index`), `9895-9932` (`heap_slot`), `9320` (`in_heap`), `shader.rs:691-730` (`heap_handle`), caché por bloque `lower.rs:9065-9080` | Programa mínimo (una tabla, un `buffer_store_dword`): 2 instrucciones de consola → 16 de trabajo + 8 handles; 29 en SPIR-V |
+| P2 | **Acceso a búfer por vista**: otra lectura de un búfer raíz (`SLOT_SHIFTS`: bytes que la vista del host empieza antes) con `UMin`, suma, comparación de desborde y select; para vistas elegidas del heap otra más (`SLOT_STRIDES`) | `lower.rs:9671-9743` (`view_shift`, `shift_at`, `shifted`), `9622` (`slot_word`) | ~11 por carga o almacenamiento crudo; ~6,5 por atómica |
+| P3 | **Constantes**: las de una tabla se leen como filas de 16 bytes de una vista cruda de todo el heap (`rawBufferLoad`), no de un CBV; un dword de CBV raíz con desplazamiento calculado cuesta 3 comparaciones y 3 selects para elegir componente | `lower.rs:9379-9466`, `8630-8652` | 1 carga por fila usada (como la consola: `s_buffer_load`), más la suma de base |
+| P4 | **Formatos de búfer convertidos en el shader** (`tbuffer_load_format_*`: el traductor lee bytes y convierte; la consola lo hace en la unidad de memoria): unorm/snorm exactos, 2_10_10_10, mitades | `lower.rs:8663` (`format_load`), `8829`, `8879` | ~22 por carga con formato |
+| P5 | **Memoria del título por dirección** (`global_load/store`, `s_load` por puntero, nodos del BVH): página = dirección/64 KiB, `UMin`, lectura del directorio (búfer raíz `SLOT_MEMORY`), rama que anota la página que falta (`SLOT_FAULTS`), handle no uniforme del heap, y ramas para los grupos que cruzan página | `lower.rs:4246-4312` (`memory`), `4319`, `4417` | 36-48 por acceso |
+| P6 | **Semántica exacta de la consola que DXIL no tiene**: `v_max/min_f32` (−0 < +0: FMax + 5), `v_mul_legacy`/`v_mad_legacy` (0·x = 0: +4), `v_med3_f32` 14, `v_max3/min3_f32` 10-12, `v_bfe_u32` 9, `v_bfe_i32` 16, `v_sin/cos_f32` 9, `v_cmp_class` 10 | `lower.rs:4880-4894`, `5125-5136`, `5047`, `5002`, `5086` | lo dicho, por instrucción |
+| P7 | **Cubos, dos veces**: `v_cubeid/sc/tc/ma` se calculan como en la consola (10-15 cada una, ~53 las cuatro) y luego el muestreo reconstruye la dirección para el muestreador del host, que vuelve a elegir cara | `lower.rs:10206`, `13531` (`cube_direction`) | ~53 + la reconstrucción por muestreo de cubo |
+| P8 | **Medias precisiones (f16) emuladas sobre bits**: cada operación f16 convierte, opera en f32 y redondea a mano | `lower.rs:4916-5000` (`f16_bits`), `11352` (`valu16`), `10730` | 45-65 por operación (`v_add_f16` 50, `v_cvt_pkrtz_f16_f32` 54, `v_cvt_f16_f32` 45) |
+| P9 | **64 bits**: `v_mul_hi_*` (zext, mul i64, shift, trunc: 5, todas de 64), desplazamientos y comparaciones de 64 bits (8-11) | `lower.rs:5104-5116`, `7750` | 5-11, en `i64` |
+| P10 | **Contador en cada bucle** (límite 128 píxel / 256 vértice / 4.096 cómputo): suma y comparación por iteración | `lower.rs:14645-14680` | 2 por iteración (dinámico: la medida estática lo cuenta una vez) |
+| P11 | **Guardas**: instrucción con efecto cuya EXEC no se pudo probar → rama + phi | `lower.rs:5513`, `6054-6080` | 1 rama + phis por instrucción guardada |
+| P12 | **wave64 en hosts de 32 carriles**: las dos mitades se intercambian valores por memoria de grupo y barreras | `lower.rs:5334` (`exchange_halves`), `emit/mod.rs:541-640` | No aplica a la RX 9060 XT (RADV da subgrupos de 64, `docs/vulkan.md` sección 4); sí a NVIDIA |
+| P13 | **Prueba de nodo de trazado de rayos** (`image_bvh_intersect_ray`) como DXIL en línea, con P5 por nodo; los recorridos listados se sustituyen por consultas de rayos del host | `emit/intersect.rs:1-25`, `emit/rayquery.rs`, `emit/sites.rs` | Sin programa de prueba que lo cuente aquí |
+| P14 | **Variante de máscara por quad**: sin prueba de profundidad antes del programa | `lower.rs:2198-2204`, `2474-2487` | Solo en draws con máscara de quad del título; frecuencia sin medir |
+
+Lo que es **más barato** traducido: la interpolación (`v_interp_p1/p2`,
+dos instrucciones por canal en consola) pasa a `loadInput` y la hace el
+interpolador del host (`lower.rs:12351`); un programa de píxel de prueba
+que solo interpola y exporta sale en ×0,89.
+
+Distribución en los 729 programas de prueba (no representativa: 696 son
+el mismo marco con una instrucción): trabajo DXIL sobre trabajo de consola
+p50 ×3,6, p90 ×7,2, máximo ×31,8 (los dos programas de P5). Programas
+escritos enteros: píxel ×0,9 a ×3,6; cómputo con imágenes ×1,6; con
+búferes crudos ×8,9; con formatos ×10,4. El factor lo pone el acceso a
+recursos, no la aritmética.
+
+### 2. Qué pasa después de emitir
+
+- **dxil-spirv no optimiza.** No enlaza el optimizador de SPIRV-Tools
+  (ninguna aparición de `Optimizer` en su código ni en
+  `vkd3d-proton/libs/vkd3d-shader`); estructura el control de flujo y
+  traduce.
+- **Marca las operaciones de coma flotante como no contraíbles.** Nuestro
+  DXIL no lleva banderas «fast» (ninguna en `emit/bitcode.rs`); dxil-spirv
+  decora entonces cada `fadd/fsub/fmul/fdiv` con `NoContraction` (o el
+  modo equivalente de float controls 2):
+  `dxil-spirv/opcodes/opcodes_llvm_builtins.cpp:695` y `3251-3262`,
+  `dxil_converter.cpp:8942-8953`. Es lo que mantiene los bits de la
+  consola (el antecedente del FMA) y cuesta poco: el compilador de la
+  consola ya fusionó lo que quiso (`v_fma_f32` existe en el código y va a
+  `FMad`, `lower.rs:10354`).
+- **RADV sí optimiza, en bucle hasta punto fijo**: copy-prop, DCE, CSE,
+  `nir_opt_if`, `nir_opt_peephole_select` (aplana ramas de hasta 8
+  instrucciones), plegado de constantes, `nir_opt_algebraic`,
+  desenrollado de bucles (`src/amd/vulkan/radv_shader.c`,
+  `radv_optimize_nir`, leído en la rama principal de Mesa por un espejo en
+  GitHub, commit `5c23a0ad`; **no en la etiqueta 26.3.1 del usuario**).
+- **Lo que NIR no puede quitar**, porque depende de datos de ejecución:
+  las lecturas de las tablas del host (P1, P2, P5), los `UMin` contra
+  límites, los selects de desborde, la conversión de formatos (P4), la
+  semántica exacta (P6-P9) y el contador de bucles (P10; además impide
+  desenrollar por conteo cuando la salida real no es constante).
+
+### 3. La cadena entera, y qué se pierde en cada salto
+
+Por shader:
+
+| Salto | Qué se pierde o se añade |
+|---|---|
+| GFX10 → IR (`ir.rs`, `structure.rs`) | Nada de información: SSA uno a uno. Se **gana** el control de flujo por carril. Se pierde que la consola ejecuta por onda: lo que es uniforme en la onda (cargas escalares, descriptores) se recalcula por hilo |
+| IR → DXIL (`emit/lower.rs`) | Tipos: todo `i32` con bitcasts (gratis en NIR). Descriptores: la consola carga 8 dwords y la unidad de texturas los usa; aquí P1-P3. Punteros: P5. Formatos: P4. Semántica: P6-P9 |
+| DXIL → SPIR-V (dxil-spirv) | Reestructura el control de flujo (el nuestro ya es reducible). Handles «bindless»: cada uso es índice + carga del descriptor del array. Las vistas raíz (nuestras tablas) son direcciones crudas en AMD (`vkd3d: state.c:536-598`, `VKD3D_RAW_VA_ROOT_DESCRIPTOR_*`). En los programas de prueba el trabajo sube de 18.428 a 27.941 instrucciones, casi todo cargas de handles |
+| SPIR-V → NIR → ACO (RADV) | Recupera lo redundante de los dos saltos anteriores; no lo de la tabla de arriba |
+
+Por draw (resumen; el inventario completo está en `docs/vulkan.md`,
+secciones 3 y 4):
+
+| Salto | Qué se duplica |
+|---|---|
+| D3D12.X → capa | La memoria del título se copia a búferes del host (fases 2, 12, 13); cada tabla de descriptores del título se convierte en una lista de ranuras del host que el shader lee (`tablefill.rs`, `draw.rs` `table_lists`; P1); las texturas se «detilean» (`carddetile.rs`) y las de profundidad tienen gemela |
+| capa → D3D12 del host → vkd3d-proton | Cada llamada cruza otra capa de CPU (perf dio vkd3d-proton 2,3 % de CPU: no es ahí). Los estados y barreras ya tienen forma de Vulkan |
+| vkd3d-proton → Vulkan | Heap «bindless» de 2^21; pipelines por estado |
+
+### 4. Conclusión honesta
+
+- **La hipótesis «el traductor infla todo el código» no se sostiene para
+  la aritmética**: es 1:1, ya optimizada, y ni nuestro optimizador ni uno
+  genérico tienen qué quitar. Reescribir el emisor como «IR SSA +
+  pasadas» es reescribir lo que ya existe.
+- **El sobrecoste que sí añade la traducción está en el acceso a
+  recursos** (P1, P2, P5: lecturas dependientes extra y límites por cada
+  descriptor, búfer y puntero) **y en familias concretas de
+  instrucciones** (P4, P6-P9). Son costes repartidos por todos los
+  shaders, que es lo que la medida de tarjeta muestra (ningún shader
+  domina). Cuánto es en milisegundos **no se sabe**: falta la frecuencia
+  en los shaders reales y falta una medida en tarjeta.
+- **No se puede afirmar todavía ni que la traducción sea el problema ni
+  que no lo sea.** Lo que sí se puede afirmar: si lo es, no se arregla
+  con un optimizador ni con otro IR, sino cambiando cómo se enlazan
+  descriptores y memoria, que es en parte arquitectura.
+
+### 5. Plan, por ganancia / coste / riesgo
+
+Todo paso obliga a retraducir (toca `crates/larp-shader/src`) salvo los
+pasos 0. Cada uno entra con interruptor en `larp_shader::SWITCHES`,
+apagado, y se verifica en GPU real contra el camino actual: en cómputo,
+búfer de salida **byte a byte** (`emit/buffer_tests.rs` ya lo hace por
+programa); en píxel, imagen byte a byte donde el cambio no toca coma
+flotante, y donde la toca se declara la tolerancia antes.
+
+| Orden | Paso | Ganancia esperada | Cómo se verifica | Coste / riesgo |
+|---|---|---|---|---|
+| 0a | **Medir los shaders reales** con `shader_cost` (abajo) | Ninguna; decide todo lo demás: da el peso de cada patrón (histograma de opcodes y de `dx.op` en los 11 programas pesados y en todos) | — | Diez minutos en el PC de Linux. Sin riesgo |
+| 0b | **Medir lo que ejecuta la tarjeta**: `RADV_DEBUG=shaderstats` existe (`src/amd/vulkan/radv_instance.c`, «dump shader statistics»): instrucciones finales de ACO por shader, para comparar con el tamaño del código de consola de los mismos 11 | Ninguna; convierte «instrucciones DXIL» en «instrucciones de la tarjeta» | — | Una sesión con caché de pipelines vacía para esos shaders. Qué imprime exactamente, sin comprobar |
+| 0c | **A/B de tarjeta por patrón sin el juego**: un programa de prueba de cómputo por patrón (P1, P2, P5) ejecutado N veces con timestamps en las pruebas del dispositivo, variante actual contra variante candidata | Da los ms por acceso que hoy no hay | El propio A/B | Pequeño; solo pruebas |
+| 1 | **P1/P2 local: límites y selects fuera del shader.** Que el host garantice lo que hoy se comprueba por acceso: listas siempre con ranura válida (sin `UMin`), `SLOT_SHIFTS` a 0 donde la vista empieza en su sitio (y el traductor sin el select de desborde cuando el desplazamiento es constante) | 4-6 instrucciones menos por descriptor y por acceso a búfer en todos los shaders; no quita la lectura dependiente | Byte a byte en cómputo; imagen byte a byte en píxel (no toca coma flotante) | Medio; riesgo: un índice fuera de rango que hoy cae en la ranura nula pasaría a leer otra vista. Retraduce |
+| 2 | **P1 de raíz: tablas nativas.** Que el traductor declare las vistas de una tabla como rangos de la firma raíz (`createHandleFromBinding` con índice) y la capa copie los descriptores contiguos al llenar la tabla, en vez de la lista de ranuras | Quita una lectura dependiente por descriptor y el trabajo de P1; a cambio, CPU por draw (copiar descriptores: `tablefill.rs` dice que el título llena una tabla entera por flush) | A/B de 0c primero; luego imagen byte a byte | Grande: cambia `draw.rs`/`descriptor/host.rs` y el traductor a la vez. Riesgo: CPU por draw, que ya es el otro cuello (fase 11). No hacerlo sin 0a y 0c |
+| 3 | **P6/P7 locales.** `v_max/min_f32` sin el arreglo de ±0 donde un operando es constante distinta de cero o el resultado solo va a un `max/min` o comparación; cubos: usar la dirección original cuando `v_cube*` solo alimenta un muestreo (saltarse ida y vuelta) | Hasta 5 por `max/min` y ~50 por muestreo de cubo; peso según 0a | `max/min`: bit a bit (es una prueba de casos); cubos: imagen con tolerancia declarada (la cara la elige el host) | Pequeño-medio. Retraduce |
+| 4 | **P5: memoria del título por puntero real.** Solo en un camino Vulkan propio: `bufferDeviceAddress` más un búfer disperso que refleje el espacio de direcciones del título dejaría `global_load` en una carga | 36-48 → ~2 por acceso, en los programas que recorren estructuras | Byte a byte en cómputo | Es arquitectura (etapas 1-3 de `docs/vulkan.md`). En D3D12 no hay equivalente |
+| 5 | **Emitir SPIR-V directo desde el IR** (camino Vulkan) | Por sí solo, **casi nada en tarjeta**: lo que dxil-spirv añade (cargas de handles) NIR ya lo quita, y la aritmética es la misma. Vale por lo que habilita: el paso 4, enlazar tablas como conjuntos o desplazamientos de un búfer de descriptores (P1 sin lista), y quitar dxil-spirv del arranque | Cómputo byte a byte contra el camino D3D12 en la misma tarjeta (la etapa 1 de `docs/vulkan.md`) | Muy grande: `lower.rs` son 15.600 líneas atadas a `dx.op`. Escritor: `rspirv` (crate, existe; sin evaluar más); validación: `spirv-val` |
+
+Optimizadores que se miraron para enchufar, y por qué no:
+
+- `spirv-opt` (SPIRV-Tools, ya vendido con dxil-spirv): medido, −0,2 % de
+  aritmética. No.
+- LLVM `opt`: LLVM 18 no abre nuestro DXIL (medido con `llvm-dis`); haría
+  falta la LLVM 3.7 de dxc. Y haría lo que ya hacen `opt.rs` y NIR. No.
+- NIR/Mesa: ya corre sobre el resultado en el PC de Linux; no es una
+  biblioteca que se pueda enlazar aparte. No aplica.
+- `naga` (crate): traductor entre lenguajes de shader de wgpu, sin
+  optimizador que añada nada aquí; no se evaluó más.
+
+### Por dónde empezar
+
+Por 0a, 0b y 0c: son baratos y hoy no hay ni un número de tarjeta que
+diga cuánto cuesta un patrón. Después el paso 1 si los `dx.op` de
+descriptores dominan los 11 programas pesados, o el 3 si dominan
+`max/min`, cubos o formatos. El paso 2 y los 4-5 solo con esos números
+delante: son los que pueden mover milisegundos de verdad y también los
+que pueden costar CPU por draw o meses.
+
+### Cómo medir los shaders reales
+
+En el PC de Linux (compila solo un ejemplo nativo; no toca `larp.exe` ni
+un juego en marcha; con juego en marcha, `nice -n 19` y `--jobs 4`).
+Necesita `llvm-bcanalyzer` (paquete `llvm`); `dxil-spirv` y `spirv-opt`
+son opcionales.
+
+```
+cd /home/joy/GTA6/Larp && export PATH="$HOME/.cargo/bin:$PATH"
+git pull --ff-only origin main
+cargo build --release -p larp-shader --example shader_cost
+. ~/.config/larp/linux.env; X=./target/release/examples/shader_cost
+find "$LARP_GAME_DIR" -type f -size -2000M -print0 | while IFS= read -r -d '' f; do
+  [ "$(head -c4 "$f" 2>/dev/null)" = SGD5 ] && printf '%s\n' "$f"; done > /tmp/sgd5-files.txt
+# todos, resumen
+xargs -d '\n' -a /tmp/sgd5-files.txt $X --worst 30 > ~/.local/share/larp/shader-cost-all.txt 2>&1
+# los once más pesados medidos (fase 13)
+xargs -d '\n' -a /tmp/sgd5-files.txt $X --hash 59b1ba494f18c894 --hash 659fe9cae59dbd88 \
+  --hash 7115e46a79c78f98 --hash 7c649c422f6208e4 --hash 11f05e25425baf60 --hash 64ea0f3428db6a24 \
+  --hash 191ecaed66eea3b1 --hash 2dc364df5d3278b8 --hash 71883e40620a567a --hash 34fb51b8a0312e82 \
+  --hash 6d7fe7745ab9c6d8 > ~/.local/share/larp/shader-cost-heavy.txt 2>&1
+# sin las pasadas de limpieza, para ver cuánto quitan en el título
+LARP_SHADER_OPT=0 xargs -d '\n' -a /tmp/sgd5-files.txt $X --worst 5 > ~/.local/share/larp/shader-cost-noopt.txt 2>&1
+```
+
+Si no hay archivos SGD5 sueltos, pasar la carpeta del juego entera. El
+hash es el del log (`pipeline.rs:101`: los 16 primeros dígitos del BLAKE3
+del contenedor); la caché de traducciones no guarda el programa original
+(`shader_cache.rs`), por eso se leen los archivos del título. Qué mirar:
+en `shader-cost-heavy.txt`, por programa, «console by name» (¿hay
+`v_cube*`, `v_max/min_f32`, `tbuffer_load_format`, `global_load`,
+`*_f16`?) y «DXIL by kind» (¿cuántos `createHandleFromHeap`,
+`rawBufferLoad`, `UMin`, `select` frente a `sample*` y aritmética?); en
+`shader-cost-all.txt`, la proporción por etapa y los percentiles.
+
+### No se hizo, y por qué
+
+- **Medir los shaders reales**: sesión del PC de Linux desconectada.
+- **Cambiar la traducción**: fuera del encargo, y sin 0a-0c sería otra
+  vez un cambio sin número.
+- **Recuento del NIR o del código final de ACO**: Mesa no trae una
+  herramienta instalada que compile un SPIR-V suelto; el camino es 0b.
+- **Auditar `larp-gpu` línea a línea** (el heap alimentado, las gemelas de
+  profundidad, el «detile»): se leyeron las cabeceras de `tablefill.rs`,
+  `descriptor/host.rs`, `byteviews.rs`, `halves.rs` y `carddetile.rs`
+  para la cadena por draw; su coste de tarjeta ya está medido en la fase
+  13 (3,4 ms de listas propias) y no es código de shader traducido.
+- **Leer `lower.rs` entero** (15.600 líneas): se leyeron las funciones
+  citadas y las que la medida señaló; puede haber patrones menores sin
+  listar (los muestreos de `image`, `lower.rs:12642`, se miraron por
+  encima: van uno a uno salvo cubos, desplazamientos fuera de rango y
+  `gather` con nivel).
+
+Sin comprobar: todo peso en el título; todo tiempo de tarjeta; que
+`RADV_DEBUG=shaderstats` imprima instrucciones por shader en Mesa 26.3.1
+bajo Proton; las pasadas de NIR en la etiqueta exacta del usuario; el
+coste en CPU del paso 2.
