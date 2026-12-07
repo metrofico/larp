@@ -694,12 +694,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-        #[cfg(feature = "diagnostics")]
-        crate::passes::submitted(
-            this as usize,
-            if this.is_null() { u32::MAX } else { queue(this).kind },
-            lists.iter().flat_map(|&l| crate::list::host_parts(l)),
-        );
+        if crate::passes::on() {
+            crate::passes::submitted(
+                this as usize,
+                if this.is_null() { u32::MAX } else { queue(this).kind },
+                lists.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+        }
         if !this.is_null() {
             submit_cut(this, lists);
             return;

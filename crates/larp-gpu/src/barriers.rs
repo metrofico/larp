@@ -976,8 +976,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         }
         recorded(list, wait.site());
     }
-    #[cfg(feature = "diagnostics")]
-    crate::passes::by(wait.site());
+    crate::passes::by_wait(wait);
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1048,8 +1047,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
+            crate::passes::by(crate::passes::TITLE);
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1088,8 +1086,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
-    #[cfg(feature = "diagnostics")]
-    crate::passes::by(stats::SITE_SYNC);
+    crate::passes::by(crate::passes::SYNC);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

@@ -1,4 +1,5 @@
-//! What ends the host's render passes, counted (diagnostics).
+//! What ends the host's render passes, counted (diagnostics, and any
+//! build with `LARP_HOST_PASSES` set beside `LARP_CARD_TIMES`: [`on`]).
 //!
 //! vkd3d-proton records a list's draws into a Vulkan render pass that it
 //! opens at the first draw and ends when a later call needs it ended: a
@@ -28,6 +29,12 @@
 //! targets are compared by descriptor handle, vkd3d-proton compares the
 //! views behind them; a clear through another descriptor of a bound
 //! image.
+//!
+//! With the two variables the lines follow the card's times
+//! (`crate::cardzones::report`) at the release build's level, with the
+//! calls in all of each kind that suspends a pass, the target clears, and
+//! the entries of the `Barrier` calls: what stands between the marks of
+//! the card's time by what ran.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -41,15 +48,38 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{BOOL, HRESULT, Interface};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-use crate::barriers::stats as sites;
+/// Whether the host lists' calls are counted in this run: in a
+/// diagnostics build, and in any build with `LARP_HOST_PASSES` set (not 0)
+/// beside `LARP_CARD_TIMES`, whose report says the counts.
+pub(crate) fn on() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "diagnostics")
+        || (crate::cardzones::times()
+            && *ASKED.get_or_init(|| {
+                std::env::var("LARP_HOST_PASSES").is_ok_and(|value| !value.is_empty() && value != "0")
+            }))
+}
+
+/// A report line: at the release build's level where the card's times
+/// are said.
+macro_rules! say {
+    ($($text:tt)*) => {
+        if crate::cardzones::times() {
+            tracing::info!($($text)*)
+        } else {
+            tracing::debug!($($text)*)
+        }
+    };
+}
 
 /// The calls that end a pass.
-const TITLE: usize = 0;
-const SYNC: usize = 1;
+pub(crate) const TITLE: usize = 0;
+pub(crate) const SYNC: usize = 1;
 const WAIT_CLAMP_AFTER: usize = 2;
 const WAIT_COPY_BEFORE: usize = 3;
 const WAIT_COPY_BETWEEN: usize = 4;
 const WAIT_COPY_AFTER: usize = 5;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const WAIT_DUMP: usize = 6;
 const BARRIER_OTHER: usize = 7;
 const RESOURCE_BARRIER: usize = 8;
@@ -106,6 +136,16 @@ static ENDED: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
 static IDLE: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
 /// Passes suspended by each call.
 static SUSPENDED: [AtomicU64; SUSPENSIONS] = [const { AtomicU64::new(0) }; SUSPENSIONS];
+/// The calls of each kind that suspends a pass, with one open or not.
+static SUSPENDING: [AtomicU64; SUSPENSIONS] = [const { AtomicU64::new(0) }; SUSPENSIONS];
+/// Clears of a colour target and of a depth target, bound or not.
+static CLEARS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Of the `Barrier` calls that are no no-op: global and buffer entries,
+/// texture entries, the texture entries whose two layouts differ, and the
+/// global and buffer entries whose access before is any (COMMON), which
+/// vkd3d-proton passes on as every write (`command.c`,
+/// `vk_access_flags_from_d3d12_barrier`).
+static ENTRIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Draws, passes opened, passes begun again after a suspension, target
 /// sets naming the bound targets (no end), indirect executions of a
 /// signature the layer did not make, Barrier calls that are no-ops.
@@ -201,6 +241,7 @@ fn end(list: *mut c_void, cause: usize) {
 }
 
 fn suspend(list: *mut c_void, kind: usize) {
+    SUSPENDING[kind].fetch_add(1, Relaxed);
     with(list, |pass| {
         pass.said[2] += 1;
         if pass.open && !pass.suspended {
@@ -215,20 +256,25 @@ thread_local! {
     static BY: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The barrier call this thread records next is of site `site`
-/// (`crate::barriers::stats`).
-pub(crate) fn by(site: usize) {
-    let cause = match site {
-        sites::SITE_TITLE => TITLE,
-        sites::SITE_SYNC => SYNC,
-        sites::SITE_CLAMP_AFTER => WAIT_CLAMP_AFTER,
-        sites::SITE_COPY_BEFORE => WAIT_COPY_BEFORE,
-        sites::SITE_COPY_BETWEEN => WAIT_COPY_BETWEEN,
-        sites::SITE_COPY_AFTER => WAIT_COPY_AFTER,
-        sites::SITE_DUMP => WAIT_DUMP,
-        _ => BARRIER_OTHER,
-    };
-    BY.set(cause + 1);
+/// The barrier call this thread records next is of cause `cause`
+/// ([`TITLE`], [`SYNC`]).
+pub(crate) fn by(cause: usize) {
+    if on() {
+        BY.set(cause + 1);
+    }
+}
+
+/// The barrier call this thread records next is the layer's wait `wait`.
+pub(crate) fn by_wait(wait: crate::barriers::Wait) {
+    use crate::barriers::Wait;
+    by(match wait {
+        Wait::ClampAfter => WAIT_CLAMP_AFTER,
+        Wait::CopyBefore => WAIT_COPY_BEFORE,
+        Wait::CopyBetween => WAIT_COPY_BETWEEN,
+        Wait::CopyAfter => WAIT_COPY_AFTER,
+        #[cfg(feature = "diagnostics")]
+        Wait::Dump => WAIT_DUMP,
+    });
 }
 
 /// The command signatures the layer made, with their argument's kind.
@@ -368,6 +414,8 @@ counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), or
     if unsafe { no_op(count, groups) } {
         NOOP_BARRIERS.fetch_add(1, Relaxed);
     } else {
+        // SAFETY: as above.
+        unsafe { entries(count, groups) };
         end(this, cause);
     }
 });
@@ -402,12 +450,18 @@ counted!(
 counted!(
     clear_depth(this, view: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, rects: u32, rect: *const RECT) -> (),
     l0().ClearDepthStencilView,
-    { clear(this, view.ptr) }
+    {
+        CLEARS[1].fetch_add(1, Relaxed);
+        clear(this, view.ptr)
+    }
 );
 counted!(
     clear_colour(this, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: *const f32, rects: u32, rect: *const RECT) -> (),
     l0().ClearRenderTargetView,
-    { clear(this, view.ptr) }
+    {
+        CLEARS[0].fetch_add(1, Relaxed);
+        clear(this, view.ptr)
+    }
 );
 counted!(
     clear_uint(this, table: D3D12_GPU_DESCRIPTOR_HANDLE, view: D3D12_CPU_DESCRIPTOR_HANDLE, resource: *mut c_void, values: *const u32, rects: u32, rect: *const RECT) -> (),
@@ -461,6 +515,9 @@ static SUBMITTED: Mutex<Vec<((usize, u32), [u64; 6])>> = Mutex::new(Vec::new());
 /// The title submits host lists (by their addresses) on its queue `queue`
 /// of the kind `kind`.
 pub(crate) fn submitted(queue: usize, kind: u32, lists: impl Iterator<Item = usize>) {
+    if !on() {
+        return;
+    }
     let mut sum = [1u64, 0, 0, 0, 0, 0];
     for list in lists {
         let said = with(list as *mut c_void, |pass| pass.said);
@@ -527,11 +584,56 @@ unsafe fn no_op(count: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
     true
 }
 
+/// Adds the entries of a `Barrier` call's groups to [`ENTRIES`].
+///
+/// # Safety
+/// `groups` is `count` barrier groups with their entries.
+unsafe fn entries(count: u32, groups: *const D3D12_BARRIER_GROUP) {
+    // SAFETY: by the contract.
+    for group in unsafe { std::slice::from_raw_parts(groups, count as usize) } {
+        let n = group.NumBarriers as usize;
+        if group.Type != D3D12_BARRIER_TYPE_TEXTURE {
+            ENTRIES[0].fetch_add(n as u64, Relaxed);
+            // SAFETY: the group's type says which entries it points at.
+            let any = unsafe {
+                if n == 0 {
+                    0
+                } else if group.Type == D3D12_BARRIER_TYPE_GLOBAL {
+                    std::slice::from_raw_parts(group.Anonymous.pGlobalBarriers, n)
+                        .iter()
+                        .filter(|b| b.AccessBefore == D3D12_BARRIER_ACCESS_COMMON)
+                        .count()
+                } else {
+                    std::slice::from_raw_parts(group.Anonymous.pBufferBarriers, n)
+                        .iter()
+                        .filter(|b| b.AccessBefore == D3D12_BARRIER_ACCESS_COMMON)
+                        .count()
+                }
+            };
+            ENTRIES[3].fetch_add(any as u64, Relaxed);
+            continue;
+        }
+        ENTRIES[1].fetch_add(n as u64, Relaxed);
+        if n == 0 {
+            continue;
+        }
+        // SAFETY: a texture group's entries.
+        let moved = unsafe { std::slice::from_raw_parts(group.Anonymous.pTextureBarriers, n) }
+            .iter()
+            .filter(|b| b.LayoutBefore != b.LayoutAfter)
+            .count();
+        ENTRIES[2].fetch_add(moved as u64, Relaxed);
+    }
+}
+
 /// Counts the calls on `list` and on every host list sharing its method
 /// table (all of them, under vkd3d-proton): the table's entries for the
 /// calls above are replaced where the table is, so the host still knows its
 /// lists by the table's address.
 pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
     static INSTALL: Mutex<()> = Mutex::new(());
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };
@@ -543,14 +645,14 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
     if watched != 0 {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::debug!(table, watched, "render passes: a host list with another method table, its calls are not counted");
+            say!(table, watched, "render passes: a host list with another method table, its calls are not counted");
         });
         return;
     }
     // The table must be the newest interface's too (it is one table in
     // vkd3d-proton), or the entries past the first interface are not there.
     if list.cast::<ID3D12GraphicsCommandList7>().map(|l| l.as_raw() != list.as_raw()).unwrap_or(true) {
-        tracing::debug!("render passes: the host list's newest interface is another object, they are not counted");
+        say!("render passes: the host list's newest interface is another object, they are not counted");
         TABLE.store(usize::MAX, Relaxed);
         return;
     }
@@ -564,7 +666,7 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
         ORIGINAL.store(copy.as_ptr() as usize, Relaxed);
         let mut old = 0;
         if VirtualProtect(table as *const c_void, size_of::<Table>(), PAGE_READWRITE, &mut old) == 0 {
-            tracing::debug!("render passes: the host list's method table cannot be written, they are not counted");
+            say!("render passes: the host list's method table cannot be written, they are not counted");
             TABLE.store(usize::MAX, Relaxed);
             return;
         }
@@ -599,15 +701,19 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
         VirtualProtect(table as *const c_void, size_of::<Table>(), old, &mut old);
     }
     TABLE.store(table, Relaxed);
-    tracing::debug!("render passes: the host lists' calls are counted for the passes they end (method table {table:#x})");
+    say!("render passes: the host lists' calls are counted for the passes they end (method table {table:#x})");
 }
 
-/// The render pass lines of the diagnostics report, per frame.
+/// The render pass lines of the diagnostics report, and with
+/// `LARP_CARD_TIMES` of the card's times, per frame.
 pub(crate) fn report(frames: f64) {
+    if !on() {
+        return;
+    }
     let take = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frames;
     let (draws, opened, resumed) = (take(&DRAWS), take(&OPENED), take(&RESUMED));
     let by_draws: Vec<f64> = BY_DRAWS.iter().map(take).collect();
-    tracing::debug!(
+    say!(
         "  render passes on the host (vkd3d-proton's rules, from every call on a host list): {draws:.0} draws in \
          {opened:.0} passes a frame, {:.1} draws a pass; passes of 1 draw {:.0}, of 2 to 3 {:.0}, of 4 to 15 {:.0}, \
          of 16 to 63 {:.0}, of 64 and more {:.0}; begun again after a suspension {resumed:.0}; target sets naming \
@@ -630,18 +736,32 @@ pub(crate) fn report(frames: f64) {
             ended += &format!("; {} {e:.0} of {:.0}", CAUSE[cause], e + idle);
         }
     }
-    tracing::debug!(
+    say!(
         "  passes ended a frame, by the call that ended them (of that many such calls, the others made with no \
          pass open){ended}"
     );
     let mut suspended = String::new();
     for kind in 0..SUSPENSIONS {
-        let n = take(&SUSPENDED[kind]);
-        if n > 0.0 {
-            suspended += &format!("; {} {n:.0}", SUSPENSION[kind]);
+        let (n, calls) = (take(&SUSPENDED[kind]), take(&SUSPENDING[kind]));
+        if calls > 0.0 {
+            suspended += &format!("; {} {n:.0} of {calls:.0}", SUSPENSION[kind]);
         }
     }
-    tracing::debug!("  passes suspended a frame, by the call{suspended}");
+    say!(
+        "  passes suspended a frame, by the call (of that many such calls, the others made with no pass open or \
+         with one suspended already){suspended}"
+    );
+    let (colour, depth) = (take(&CLEARS[0]), take(&CLEARS[1]));
+    let entries: Vec<f64> = ENTRIES.iter().map(take).collect();
+    say!(
+        "  target clears a frame, bound or not: {colour:.0} of colour, {depth:.0} of depth; entries of the Barrier \
+         calls that are no no-op a frame: {:.0} global or buffer ({:.0} of them with any access before), {:.0} \
+         texture ({:.0} of them with two layouts)",
+        entries[0],
+        entries[3],
+        entries[1],
+        entries[2],
+    );
     let transitions = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut transitions: Vec<_> = transitions.into_iter().collect();
     transitions.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
@@ -656,7 +776,7 @@ pub(crate) fn report(frames: f64) {
         text += &format!("; {what} {:.1} ({:.1})", calls as f64 / frames, ended as f64 / frames);
     }
     if !text.is_empty() {
-        tracing::debug!(
+        say!(
             "  the ResourceBarrier calls of ours a frame, by their first entry (of them ending a pass), most first{text}"
         );
     }
@@ -669,7 +789,7 @@ pub(crate) fn report(frames: f64) {
         text += &format!("; {x}x{y}x{z} {:.1}", n as f64 / frames);
     }
     if !text.is_empty() {
-        tracing::debug!("  direct compute dispatches a frame, by their groups ({kinds} sizes), most first{text}");
+        say!("  direct compute dispatches a frame, by their groups ({kinds} sizes), most first{text}");
     }
     let mut queues = std::mem::take(&mut *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()));
     queues.sort_by_key(|&((queue, kind), _)| (kind, queue));
@@ -690,7 +810,7 @@ pub(crate) fn report(frames: f64) {
         );
     }
     if !text.is_empty() {
-        tracing::debug!(
+        say!(
             "  the title's submissions a frame, by its queue (the graphics queue's run on the host's graphics queue, \
              the compute queues' on its compute queue, but in a timing run, where every submission runs on the \
              graphics queue and is waited for; a host list is a title list or its part between two waits; \

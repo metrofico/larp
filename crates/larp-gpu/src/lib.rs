@@ -34,7 +34,6 @@ mod hostmem;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
-#[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
 pub mod pieces;

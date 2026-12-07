@@ -180,7 +180,6 @@ pub(crate) fn tables_done(lists: &[This]) {
 
 /// The host lists a title list was recorded into, as the addresses the
 /// host knows them by: its earlier parts, then the one it records in.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn host_parts(this: This) -> Vec<usize> {
     use windows::core::Interface;
     if this.is_null() {

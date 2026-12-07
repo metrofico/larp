@@ -922,6 +922,11 @@ pub(crate) fn report() {
     // Both queues' stretches by class: draws, dispatches, the layer's own
     // lists, and what a list holds before its first draw or dispatch.
     let mut classes = [0.0; 4];
+    // Per class: its stretches a frame, its kinds, and the milliseconds a
+    // frame of the kinds whose stretches average under [`SHORT_MS`].
+    let mut class_parts = [(0.0, 0usize, 0.0); 4];
+    // The dispatches by program: milliseconds and stretches a frame.
+    let mut dispatches: Vec<(f64, f64, String)> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -939,7 +944,16 @@ pub(crate) fn report() {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
-            classes[class_of(name)] += ms(s.ticks) / frames;
+            let class = class_of(name);
+            classes[class] += ms(s.ticks) / frames;
+            class_parts[class].0 += s.stretches as f64 / frames;
+            class_parts[class].1 += 1;
+            if ms(s.ticks) < SHORT_MS * s.stretches as f64 {
+                class_parts[class].2 += ms(s.ticks) / frames;
+            }
+            if class == CLASS_DISPATCHES {
+                dispatches.push((ms(s.ticks) / frames, s.stretches as f64 / frames, name.to_string()));
+            }
         }
         if queue == crate::queues::GRAPHICS {
             let places = crate::framecosts::STAGE_NAMES.into_iter().chain(["before its submission began"]);
@@ -1010,15 +1024,36 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let part = |class: usize| {
+        let (stretches, kinds, short) = class_parts[class];
+        format!(
+            "{:.2} ms in {stretches:.1} stretches of {kinds} kinds ({short:.2} ms of it in kinds whose stretches \
+             average under {SHORT_MS} ms)",
+            classes[class]
+        )
+    };
     tracing::info!(
-        "the card's time by class of work (LARP_CARD_TIMES), per frame over {frames:.0} frames, both queues: draws {:.2} \
-         ms, dispatches {:.2} ms, the layer's own lists {:.2} ms, lists' starts before a draw or dispatch {:.2} ms (a \
-         stretch runs to the next mark: it holds the clears, copies and barriers recorded behind its work)",
-        classes[CLASS_DRAWS],
-        classes[CLASS_DISPATCHES],
-        classes[CLASS_LAYER],
-        classes[CLASS_START],
+        "the card's time by class of work (LARP_CARD_TIMES), per frame over {frames:.0} frames, both queues: draws {}, \
+         dispatches {}, the layer's own lists {}, lists' starts before a draw or dispatch {} (a stretch runs to the \
+         next mark: it holds the clears, copies and barriers recorded behind its work; draws' and dispatches' \
+         stretches end where the pipeline changes)",
+        part(CLASS_DRAWS),
+        part(CLASS_DISPATCHES),
+        part(CLASS_LAYER),
+        part(CLASS_START),
     );
+    dispatches.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if !dispatches.is_empty() {
+        let said: Vec<String> =
+            dispatches.iter().take(60).map(|(ms, n, name)| format!("{name} {ms:.3} ({n:.1})")).collect();
+        tracing::info!(
+            "the card's time in dispatches by program (LARP_CARD_TIMES), per frame over {frames:.0} frames, the heaviest \
+             sixty of {} as ms a frame (stretches a frame): {}",
+            dispatches.len(),
+            said.join("; ")
+        );
+    }
+    crate::passes::report(frames);
     unsent.retain(|(ms, _)| *ms >= 0.005);
     if !unsent.is_empty() {
         unsent.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1049,6 +1084,12 @@ const DRAWS: &str = "draws: ";
 /// What the name of a list of the layer's own starts with ([`layer`]'s
 /// callers; [`class_of`] finds them by it).
 const LAYER: &str = "layer: ";
+
+/// The average stretch, in milliseconds, under which a kind's time is
+/// said apart in [`report`]'s sums by class: work so short that what the
+/// card does around it (the waits the barriers behind it ask for, the
+/// pass ended and begun) is a large part of its stretch.
+const SHORT_MS: f64 = 0.05;
 
 const CLASS_DRAWS: usize = 0;
 const CLASS_DISPATCHES: usize = 1;

@@ -1358,7 +1358,10 @@ pub(crate) fn log(frames: f64) {
     }
     crate::draw::window_report(frames);
     crate::barriers::stats::report(frames);
-    crate::passes::report(frames);
+    // (With `LARP_CARD_TIMES` the card's times say them.)
+    if !crate::cardzones::times() {
+        crate::passes::report(frames);
+    }
     crate::rootsize::report(frames);
     crate::pipeline::blobs_report();
     crate::pipeline::live_quads_report();

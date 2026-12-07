@@ -3637,3 +3637,232 @@ Por orden de lo que la medida real dice que pesa:
 - **Ejecutar programas con imágenes o de ondas de 64 en `spirv_run`**: el
   arnés no enlaza imágenes y lavapipe no tiene ondas de 32/64.
 - **GitHub Actions**: no se usa.
+
+## Fase 16: por qué el trabajo de la tarjeta dura ~21-26 ms a media potencia (diagnóstico)
+
+Encargo: explicar, con código y medida, por qué la cola gráfica tarda
+21-26 ms por frame con la tarjeta a 85-116 W de 182, y decir qué cambio de
+arquitectura lo quita. **No se tocó `crates/larp-shader/src` ni nada de lo
+que se envía a la tarjeta: nadie retraduce y la imagen es la misma.**
+Entran dos medidas (una con interruptor propio, apagada) y este texto. El
+juego estuvo abierto toda la fase (solo lectura): **la causa no queda
+demostrada; queda acotada, con el experimento que decide cada rama.**
+
+### La medición de partida (PC de Linux, build `6b1eff3`, 7 dic 21:04-21:09 UTC)
+
+RX 9060 XT 16 GB, RADV (Mesa 26.3.1-arch3.5, GFX12), vkd3d-proton de Proton
+Experimental 11.0-20261112 (`build=2576c0b4adfae4a`), kernel
+7.3.7-2-cachyos, FSR `quality` 1712x960→2560x1440, `LARP_CARD_TIMES=1`.
+Sin ninguna variable `RADV_*`/`MESA_*`; `VKD3D_CONFIG=pipeline_library_app_cache`.
+
+| Por frame | 21:04:30 | 21:08:59 |
+|---|---|---|
+| draws, tiempo entre presents | 7.726, 32,9 ms | 6.260, 27,5 ms |
+| `graphics queue` (trabajo) | 25,73 ms en 1.606 clases | 20,81 ms en 1.473 |
+| `between lists` (huecos) | 7,15 ms | 5,70 ms |
+| `by class of work`: draws | 10,14 ms | 6,06 ms |
+| dispatches | **12,75 ms** | **12,12 ms** |
+| listas de la capa | 2,61 ms | 2,48 ms |
+| comienzos de lista | 0,23 ms | 0,15 ms |
+
+La tarjeta, 20 muestras a 0,25 s (21:09:05, 36-40 fps):
+
+| Qué | Leído |
+|---|---|
+| `gpu_busy_percent` | media 70 (de 4 a 100: oscila muestra a muestra) |
+| `mem_busy_percent` | media 15, máximo 30 |
+| `power1_average` | 85-116 W, media 104 (`power1_cap` 182 W) |
+| sclk (`freq1_input`) | 2.907-3.199 MHz en 19 de 20 (el nivel alto de `pp_dpm_sclk` es 2.780) |
+| mclk, fclk | 1.258 MHz (el máximo) y 2.016 de 2.400, fijos |
+| fdinfo del proceso, 1,01 s | `drm-engine-gfx` 85,5 % del tiempo, `drm-engine-compute` 2,6 % |
+| enlace PCIe | la tarjeta negocia 32 GT/s x16 dentro de sí; **el enlace al puerto raíz (`0a:00.0`) va a 8,0 GT/s x16** (Gen3) |
+| `amdgpu_pm_info` | no legible sin sudo |
+
+### Lo que estos números ya dicen
+
+1. **El suelo fijo son los dispatches.** 12,1-12,8 ms con 6.260 y con 7.726
+   draws; los draws van de 6,1 a 10,1 ms con la escena. Con ~1.000 draws
+   la cola daba 16,9 ms: 12 de dispatches + 2,5 de la capa + ~2 de draws.
+   Eso es el techo de ~50 fps (más los huecos).
+2. **La fase 15 no podía mover la cola.** Los tres programas de píxel más
+   pesados suman 0,54 + 0,26 + 0,20 ≈ 1,0 ms de 20,8 (línea de las
+   21:08:59): un 28 % menos de instrucciones en ellos es como mucho 0,3 ms,
+   por debajo del ruido entre escenas. Que no se moviera **no** prueba que
+   el tiempo no sea sombreado.
+3. **Los dispatches son muchos programas, no uno.** Los 18 de cómputo que
+   la línea nombra suman 5,67 ms (uno de 1,54; el resto 0,15-0,45), cada
+   uno un tramo por frame; los otros 6,45 ms están en programas de menos
+   de 0,15 ms cada uno: al menos 43 más. La línea no los nombraba (solo
+   los cuarenta más pesados): entra la línea que sí (abajo).
+4. **La tarjeta no está frenada por reloj ni por memoria propia.** sclk
+   por encima de su nivel alto, mclk al máximo, `mem_busy_percent` 15 %.
+   La cola tiene un trabajo en ejecución el 85 % del tiempo (fdinfo; la
+   capa dice 89-91 %) y aun así consume el 57 % del tope. Cabe en dos
+   explicaciones y solo en dos: o el trabajo ocupa pocos núcleos a la vez
+   (pases cortos separados por esperas a que la tarjeta quede en reposo),
+   o son pases limitados por otra cosa que el cálculo y la memoria de la
+   tarjeta. La primera se mide contando esperas (abajo); la segunda con el
+   A/B de resolución.
+
+### Hipótesis, una por una
+
+| Hipótesis | Estado | Evidencia |
+|---|---|---|
+| 1. Barreras, clears y copias que la capa graba alrededor de cada draw/dispatch | **sin decidir; es la candidata con mecanismo leído de punta a punta.** No se pudo contar con el juego abierto: entra el contador | Mecanismo (abajo, «La cadena de una barrera global»). La capa pasa los dispatches 1 a 1 (`draw.rs:4004`); el «clamp» por ejecución indirecta ya no existe salvo en dispatches partidos (`draw.rs:6628-6648`, `indirect.rs:1-34`). Las barreras de buffer del título van como **barreras globales** y las esperas propias de la capa y el «wait for earlier work» del título como globales ALL/COMMON→ALL/COMMON (`barriers.rs:6-16`, `414`, `934-936`, `1088-1094`; `list.rs:1992-2001`, `1156-1180`, `1438`, `1525-1534`) |
+| 2. Fragmentación: pases de render rotos por lista o por estado | **sin decidir** (mismo contador). En esta tarjeta el coste no puede ser descompresión | Qué acaba un pase en vkd3d-proton `16ff748`, `libs/vkd3d/command.c`: `Barrier` (23056), `ResourceBarrier` (14073), `OMSetRenderTargets` con otros destinos (15458), todo dispatch (`update_compute_state`, 8340), `CopyResource` (11296), clears de un destino enlazado (15601-15644) y de UAV (16104-17042); lo suspenden `CopyBufferRegion` (9487), `CopyTextureRegion`, consultas con ámbito (17770), `ResolveQueryData` (17914), `WriteBufferImmediate` (20311). Un timestamp **no** lo acaba si su índice no se usó en la lista (17786-17797). En RADV sobre GFX12 una transición de profundidad no descomprime nada (`radv_cmd_buffer.c:16483-16484`: `if (pdev->info.gfx_level >= GFX12) return;`) y no hay DCC que desactivar por formato (`radv_image.c:153-154`). Acabar y abrir un pase no pide espera por sí mismo; la piden las barreras |
+| 3a. Los dispatches leen el heap alimentado en memoria `GPU_UPLOAD` y eso penaliza | **descartada por código** | vkd3d-proton pide para `GPU_UPLOAD` memoria `DEVICE_LOCAL \| HOST_VISIBLE \| HOST_COHERENT` (`memory.c:805-807`): en RADV el tipo de VRAM visible (`radv_physical_device.c:548-551`, dominio `RADEON_DOMAIN_VRAM`). La tarjeta lee VRAM; lo que cruza el bus son las escrituras de la CPU |
+| 3b. Lo que leen los shaders está en memoria del PC y cruza un enlace Gen3 | **descartada para lo que la capa controla; residual sin medir** | Desde el primer buffer `GPU_UPLOAD`, vkd3d-proton deja de poner los `UPLOAD` en VRAM (`memory.c:793-801`: «UPLOAD_HEAP memory will not use ReBar memory because the game has allocated memory from the GPU_UPLOAD_HEAP in the past»). Upstream ya lo sabía: el scratch de las listas (constantes de cada draw) y las tablas van a memoria de la tarjeta mapeada (`host.rs:3190-3222`, `descriptor/host.rs:489-498`). Lo que queda en `UPLOAD` son orígenes de copia (piezas, texturas, staging: `pieces.rs:592`, `texevents.rs:1288`, `staging.rs:232`), 730 MiB de GTT. La cola de copia (objetos y tomados, 26 MB por frame) sí lee del PC por el enlace Gen3: corre en el anillo de cómputo (`device.c:3138-3142`), 2,6 % ocupado |
+| 3c. Buffers o texturas reservados (sparse) con coste de traducción | **descartada por código** | Solo son reservados los buffers de estructuras de trazado de rayos, su pool de posiciones y las piezas de geometría (`sparse.rs:1-12`, `295`); ninguna textura del título. Un buffer reservado se direcciona por las mismas tablas de páginas de la tarjeta que uno entero |
+| 3d. ¿Pases a pantalla completa o por mosaico? | **sin decidir** | La línea nueva `direct compute dispatches a frame, by their groups` lo dice (grupos de cada dispatch) |
+| 4. Formatos/flags que impiden compresión (DCC/HTILE) | **descartada para esta tarjeta** (GFX12), salvo HiZ | Los flags de las texturas del título son los del título (`resource.rs:1888`). En GFX12 no hay descompresión de profundidad ni de color en las transiciones (arriba). **Sí hay un caso propio de RDNA4**: RADV aplica por defecto el arreglo de HiZ «full» (`radv_physical_device.c:2831`), que apaga HiZ y da por inválidos sus metadatos en cuanto un draw escribe profundidad con profundidad y stencil activos a la vez (`radv_cmd_buffer.c:6219-6270`). Si el pase de geometría del título usa stencil, el descarte jerárquico de profundidad está apagado para él. Afecta a `draws` (6-10 ms), no a los dispatches. A/B abajo |
+| 5. `auto` de amdgpu baja el reloj | **descartada como causa principal** | sclk 2.907-3.199 MHz, por encima del nivel alto de la tabla (2.780); mclk al máximo. En la muestra anterior (21:04) llegó a bajar a 2.355: el A/B con `high` puede valer algún punto porcentual, no los 12 ms |
+| 6. La propia medida (`LARP_CARD_TIMES`) frena la tarjeta | **posible, sin medir; nuevo** | RADV: tras un timestamp de fin de tubería, la siguiente barrera con etapa de origen añade `AC_BARRIER_SYNC_BOTTOM_OF_PIPE` (`radv_query.c:2719-2725`, `radv_cmd_buffer.c:8000-8002`), un suceso que «espera a todo» (`ac_barrier.c:22-29`, `124-146`). Con un timestamp en cada cambio de pipeline (miles por frame), cada barrera del título pasa a esperar a toda la tubería. Además la lectura de los timestamps cuesta 0,52-0,53 ms de hueco por frame (ya medido). A/B abajo: es gratis |
+
+### La cadena de una barrera global, leída entera
+
+1. La capa: una entrada de buffer del título, y cada espera propia, es una
+   barrera **global** (`barriers.rs:6-16`). `FULL` y las esperas de copia
+   son `SYNC_ALL` con acceso `COMMON` antes (`barriers.rs:414`, `934`).
+2. vkd3d-proton: `D3D12_BARRIER_ACCESS_COMMON` es
+   `VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT`
+   (`command.c:22546-22547`), y una barrera de buffer se trata como global
+   (`command.c:22800-22808`: «We get very little out of buffer barriers»).
+3. Mesa: `MEMORY_WRITE` se expande a todas las escrituras de las etapas
+   (`src/vulkan/runtime/vk_synchronization.c:36-46`). En RADV, para una
+   barrera sin imagen, `has_CB_meta = has_DB_meta = true` y la imagen no es
+   «coherente» (`radv_cmd_buffer.c:8073-8074`): escritura de color →
+   `SYNC_AND_INV_CB` + `INV_L2` (8109-8115), de profundidad →
+   `SYNC_AND_INV_DB` (8117-8123), de transferencia → las dos (8125-8134),
+   de almacenamiento → `INV_L2` (8087-8101).
+4. `ac_barrier.c:124-146`: con CB y DB a la vez se emite
+   `CACHE_FLUSH_AND_INV_TS_EVENT`: «Flush CB/DB. Note that this also idles
+   all shaders, including compute shaders», más la invalidación de la
+   caché L2.
+
+Es decir: **cada barrera global ALL/COMMON de la capa es, en esta
+tarjeta, vaciar la tubería entera, volcar e invalidar las cachés de color
+y profundidad e invalidar L2**, aunque lo que ordena sea un buffer. Una
+barrera de UAV entre dos dispatches del título, en cambio, es solo esperar
+al cómputo e invalidar L2. Cuántas de cada una hay por frame es lo que no
+se sabe: lo dice el contador. (Leído en Mesa `main`, `b3068ad7`,
+27.0.0-devel, espejo `chaotic-cx/mesa-mirror`; el PC tiene 26.3.1: las
+líneas pueden diferir, el camino no se comprobó en esa versión.)
+
+### Qué entra
+
+| Cambio | Interruptor | Comprobado | Por medir con el juego |
+|---|---|---|---|
+| **El contador de pases del host, también en el build normal.** `passes.rs` (de upstream, hasta ahora solo en builds de diagnóstico) sustituye las entradas de la tabla de métodos de las listas del host por otras que cuentan y siguen, con las reglas de vkd3d-proton: draws y pases abiertos, pases por número de draws, qué llamada acabó cada pase (barreras del título, sus esperas 0x420, esperas de la capa, dispatches, cambio de destinos, clears), qué los suspendió (copias, consultas), grupos de cada dispatch directo, envíos por cola. Añadido: llamadas totales de cada clase que suspende, clears de color y de profundidad, y las entradas de las llamadas `Barrier` (globales o de buffer, **cuántas con acceso COMMON antes**, de textura, cuántas cambian de layout). Las líneas salen a nivel `info` detrás de las de `LARP_CARD_TIMES` | `LARP_HOST_PASSES=1` junto a `LARP_CARD_TIMES` (**apagado**; en builds de diagnóstico, como antes) | `tools/check-windows.sh` con y sin `--features diagnostics`, sin avisos nuevos. **No ejecutado en ningún dispositivo** (el juego estaba abierto) | «Los A/B», punto 1 |
+| `the card's time by class of work` dice además, por clase, tramos por frame, número de clases y cuánto de su tiempo está en clases cuyo tramo medio no llega a 0,05 ms | `LARP_CARD_TIMES` | compila; `cardzones::tests` no cambia | Si los dispatches son pocos tramos largos o muchos cortos |
+| Línea nueva `the card's time in dispatches by program (LARP_CARD_TIMES) ...: the heaviest sixty of N as ms a frame (stretches a frame)` | `LARP_CARD_TIMES` | compila | La lista de programas de cómputo para `shader_cost` (fase 14) |
+
+Sin `LARP_HOST_PASSES` nada cambia en lo que la capa llama: `on()` es
+falso, la tabla de métodos no se toca. Con ella cuesta un cerrojo por
+llamada contada en los hilos que graban (procesador, no tarjeta): los
+tiempos de `frame costs` de esa sesión no se comparan con los de otra.
+
+Qué se buscó antes de escribir: el contador ya existía (`passes.rs`,
+upstream) y no hay ninguna medida suya en `docs/`; RGP (abajo) da lo mismo
+y más, pero necesita instalar la herramienta de AMD y abrir la captura a
+mano.
+
+### Los A/B, por orden de valor (todos son una línea en `~/.config/larp/linux.env` y relanzar)
+
+`linux.env` se carga con `set -a` (`linux/common.sh:62-67`): cualquier
+variable llega al proceso. Comprobar siempre con
+`tr '\0' '\n' < /proc/$(pgrep -f 'larp[.]exe run' | head -1)/environ | grep -E 'RADV|MESA|radv_|LARP_HOST|LARP_UPSCALER'`.
+Misma escena (parado en el mismo sitio, dos minutos), una variable cada
+vez, y de cada sesión las líneas `host: N fps`, `the card's time by class
+of work`, `the card's time by what ran` y, con el punto 1, las de `render
+passes`.
+
+1. **`LARP_HOST_PASSES="1"`** (build de esta fase). Decide las hipótesis 1,
+   2 y 3d. Mirar: `passes ended a frame` (cuántas barreras del título,
+   cuántas esperas 0x420, cuántas esperas de la capa), `entries of the
+   Barrier calls ... N global or buffer (M of them with any access
+   before)`, `direct compute dispatches a frame, by their groups`, y en `by
+   class of work` los tramos de dispatches. Si M son cientos o miles por
+   frame, la cadena de arriba es la causa candidata con número.
+2. **Resolución: `LARP_UPSCALER_SCALE="performance"`** contra `quality`
+   (1280x720 frente a 1712x960: 44 % menos píxeles; el arranque dice
+   `max_render=`). Mirar `dispatches X ms` y `draws X ms`. Si los
+   dispatches bajan cerca de ese 44 %, es sombreado/memoria por píxel y el
+   camino es la traducción de los programas de cómputo (la línea de los
+   sesenta dice cuáles) o la resolución; si bajan menos de un 15 %, es
+   coste fijo por pase: esperas y vaciados. Indicio que ya hay, débil
+   (builds y escenas distintas): con `balanced` la cola daba 18,0 ms a
+   3.788 draws y 28,6 a 8.618 (fase 12); con `quality`, 18,9 a 2.924 y
+   24,8 a 7.144 (fase 13): un 29 % más de píxeles no se ve.
+3. **`LARP_CARD_TIMES` quitada** (comentar la línea): solo `host: N fps` y
+   `times between presents`. Si los fps suben más de un 5 % en el mismo
+   sitio, la medida frena la tarjeta (hipótesis 6) y los milisegundos de
+   todas las fases están inflados en esa proporción.
+4. **`RADV_DEBUG="syncshaders"`** y después **`RADV_DEBUG="fullsync"`**
+   (Mesa, `docs/envvars.rst`: «synchronize all pending work after all
+   draws/dispatches (this includes syncshaders but also flushes all
+   caches)»; `radv_cmd_buffer.c:2207-2240`). Es la prueba inversa: fuerza
+   tras **cada** draw y dispatch lo que una barrera global hace.
+   `syncshaders` − normal = lo que hoy se gana por solapar trabajo;
+   (`fullsync` − `syncshaders`) / (draws + dispatches por frame) = lo que
+   cuesta un vaciado de cachés. Ese coste por el M del punto 1 es lo que
+   hoy cuestan las barreras globales. Si con `syncshaders` los dispatches
+   no cambian, ya corren en serie.
+5. **RDNA4: `radv_gfx12_hiz_wa="disabled"`** (opción de driconf; Mesa la
+   lee del entorno, `src/util/xmlconfig.c:431-443`). Solo para medir: es
+   un arreglo de un fallo del hardware y puede dejar artefactos de
+   profundidad. Mirar `draws X ms`. La inversa, `RADV_DEBUG="nohiz"`: si
+   con ella `draws` no cambia, HiZ ya estaba apagado por el arreglo.
+6. **Una captura RGP**: `MESA_VK_TRACE="rgp"` y
+   `MESA_VK_TRACE_TRIGGER="/tmp/larp-rgp"`, y con el juego en la escena
+   `touch /tmp/larp-rgp`; la captura queda en `/tmp/*.rgp` y se abre con
+   Radeon GPU Profiler (Radeon Developer Tool Suite, hay build de Linux).
+   Da por suceso su duración, cada barrera con lo que vacía (los
+   `AC_RGP_FLUSH_*` de `ac_barrier.c`) y la ocupación de ondas: es la
+   medida directa de «ocupada sin trabajar». Con
+   `VKD3D_CONFIG="pipeline_library_app_cache,debug_utils"` vkd3d-proton
+   etiqueta cada barrera («Global barrier (...)», `command.c:22739-22747`).
+7. **`power_dpm_force_performance_level`** (no se ejecutó; necesita root):
+   `echo high | sudo tee /sys/class/drm/card1/device/power_dpm_force_performance_level`,
+   jugar, y `echo auto | sudo tee ...` al acabar. Mirar `host: N fps` y
+   `freq1_input`. Se espera poco (hipótesis 5).
+8. **`LARP_RADV_TRANSFER_QUEUE="1"`** (fase 13, punto 4): sigue pendiente;
+   toca los huecos (1-1,9 ms tras la cola de copia), no el trabajo.
+
+### La causa más probable, y qué la quita
+
+Sin el contador no se puede poner número. Con lo leído, el orden es:
+
+1. **Esperas y vaciados entre pases cortos** (hipótesis 1 con 6): explica a
+   la vez los dispatches en decenas de programas de 0,1-0,4 ms, el
+   consumo a media potencia con la cola ocupada y `mem_busy` al 15 %. Si
+   el punto 1 lo confirma, el arreglo es de la capa y pequeño frente a lo
+   demás: que las barreras globales que solo ordenan buffers no nombren
+   escrituras de color, profundidad ni transferencia (acceso explícito de
+   buffer en vez de COMMON en `barriers.rs`, con interruptor), y unir las
+   esperas contiguas. Coste: días, con prueba de dispositivo; riesgo: una
+   espera del título (0x420) que sí ordenara una textura. Ganancia: no se
+   puede decir sin los puntos 1 y 4; el techo son los 12 ms de dispatches
+   más parte de los draws.
+2. **Trabajo real por píxel de los programas de cómputo traducidos**: si
+   el punto 2 lo confirma, no hay nada que quitar del flujo de órdenes; es
+   la fase 14/15 aplicada a cómputo (ahora con la lista de programas) o el
+   camino Vulkan propio (`docs/vulkan.md`).
+3. **HiZ apagado en RDNA4** para los draws: hasta parte de 6-10 ms, solo
+   en esta tarjeta; lo decide el punto 5 y no es de la capa.
+
+El dato de Windows (RTX 5070 Ti, ~20 fps en una fase anterior) no se pudo
+volver a medir: esa sesión es anterior a las fases 11-13, cuando mandaba
+el procesador; no dice nada de esta cola.
+
+### No se hizo, y por qué
+
+- **Cambiar las barreras de la capa**: la causa no está demostrada; el
+  encargo pide medida antes. El contador es el paso previo.
+- **Ejecutar algo en el PC de Linux**: el juego estuvo abierto; ni build
+  ni pruebas de dispositivo. `LARP_HOST_PASSES` no se ha ejecutado en un
+  build normal en ningún sitio (en builds de diagnóstico es el código de
+  upstream).
+- **`amdgpu_pm_info`, `perf`/GPUVis de la cola**: piden root.
+- **Leer Mesa 26.3.1**: se leyó `main`; `gitlab.freedesktop.org` no es
+  alcanzable desde aquí.
+- **Windows**: sin sesión en esta fase.
