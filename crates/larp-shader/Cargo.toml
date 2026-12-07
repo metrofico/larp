@@ -38,6 +38,12 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+# The test that runs two settings of the translator against each other on
+# a Vulkan device (`tests/spirv_run.rs`); the loader is opened by name at
+# run time, nothing is linked.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ash = { version = "0.38.0", default-features = false, features = ["std"] }
+
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]

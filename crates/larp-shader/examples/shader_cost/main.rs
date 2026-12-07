@@ -9,6 +9,9 @@
 //!   --hash <hex>         only the containers whose BLAKE3 begins so (the 16 digits the
 //!                        log names a shader by); may be given several times
 //!   --host-wave <n>      the host's widest wave (64; 32 for hosts of 32-lane waves)
+//!   --view-heap <slots>  translate as `larp-gpu` does for a host view heap of so many
+//!                        slots (2097152 on AMD, 1000000 on NVIDIA): view indices are
+//!                        clamped to its null slots (none: no clamp, as offline)
 //!   --dxil-spirv <path>  convert too (else `LARP_DXIL_SPIRV`; none: no SPIR-V columns)
 //!   --spirv-opt <path>   and count once more after `spirv-opt -O`
 //!   --list               one line per program
@@ -31,7 +34,7 @@
 //! handles and plain jumps; of the SPIR-V the same and its address and
 //! composite instructions. The translation's settings are the defaults of
 //! a process that is not `larp-gpu` (`LARP_SHADER_OPT` is read; the view
-//! heap's limits are the defaults, not a host's).
+//! heap's limits are the defaults, not a host's, without `--view-heap`).
 
 #[path = "../../tests/dxil_spirv/container.rs"]
 #[allow(dead_code)]
@@ -333,6 +336,13 @@ fn main() {
             "--kinds" => kinds_too = true,
             "--hash" => hashes.push(value("--hash").to_lowercase()),
             "--host-wave" => wave = value("--host-wave").parse().expect("--host-wave: a number"),
+            "--view-heap" => {
+                // (`larp-gpu`'s `descriptor/host.rs`: the last slot is null, and the
+                // title's slots end 2 + 2^17 + 2^18 slots before the heap's end)
+                let slots: u32 = value("--view-heap").parse().expect("--view-heap: a number");
+                emit::set_view_heap_limit(slots - 1);
+                emit::set_view_title_limit(slots.saturating_sub(2 + (1 << 17) + (1 << 18)));
+            }
             "--worst" => worst = value("--worst").parse().expect("--worst: a number"),
             "--jobs" => jobs = value("--jobs").parse().expect("--jobs: a number"),
             "--dxil-spirv" => converter = Some(PathBuf::from(value("--dxil-spirv"))),

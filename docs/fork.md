@@ -3394,3 +3394,216 @@ Sin comprobar: todo peso en el título; todo tiempo de tarjeta; que
 `RADV_DEBUG=shaderstats` imprima instrucciones por shader en Mesa 26.3.1
 bajo Proton; las pasadas de NIR en la etiqueta exacta del usuario; el
 coste en CPU del paso 2.
+
+## Fase 15: menos instrucciones en la traducción, con prueba de igualdad bit a bit
+
+Encargo: empezar ya a reescribir lo que la fase 14 señaló («cómo llega
+cada shader a sus texturas, búferes y memoria»), sin esperar más medidas,
+pero con una condición que no admite excepciones: cada cambio entra con
+prueba de equivalencia (el antecedente es el FMA fusionado, que rompió la
+imagen sin que ninguna prueba lo viera). **Todo lo que entra en esta fase
+da los mismos bits que antes para cualquier entrada, y eso está ejecutado,
+no razonado.** Toca `crates/larp-shader/src`: todos retraducen sus shaders
+en el siguiente arranque, una vez (un solo bloque).
+
+### La medida que faltaba en la fase 14 (llegó durante esta)
+
+El PC de Linux volvió y ejecutó los encargos pendientes en `7f3d7db`,
+con el juego cerrado: las pruebas de dispositivo de la fase 13 bajo
+Proton (todas pasan; `mapped card buffers tested: 6 of 6`), el build real
+y `shader_cost` sobre `shaders.rpf` y el ejecutable (25.904 contenedores,
+25.699 contados; sin `dxil-spirv` en ese PC: no hay columna SPIR-V).
+Salidas en `~/.local/share/larp/shader-cost-{all,heavy,noopt}.txt` de ese
+PC. Lo que dicen:
+
+| Qué | Medido |
+|---|---|
+| Trabajo DXIL sobre trabajo de consola, los 25.699 programas | ×2,62 (p50 ×2,65, p90 ×3,97, p99 ×5,41, máx. ×37,45). Sin las pasadas de limpieza, ×3,78 |
+| Por etapa | vértice ×3,03, píxel ×2,49, cómputo ×2,47, malla ×3,13 |
+| Los 11 programas pesados de la fase 13 | ×4,11 en conjunto: tres de píxel (`7115e46a…`, `659fe9ca…`, `59b1ba49…`) en ×20-22; los otros ocho entre ×2,0 y ×4,4 |
+| La instrucción de consola más frecuente | `v_mul_legacy_f32`: 5.915.527 de 43,8 M (la multiplicación corriente, `v_mul_f32`, 379.127). Cada una son 5 de trabajo en DXIL (el producto, dos comparaciones con cero, un `or`, un `select`): del orden de 23 M de los 95,1 M de trabajo DXIL |
+| Los tipos de DXIL más frecuentes | `select` 15,6 M, `fcmp` 8,6 M, `FMad` 7,1 M, `fmul` 7,0 M, `icmp` 6,6 M, `add` 6,4 M, `or` 6,4 M, `and` 5,7 M, **`UMin` 4,66 M**, `lshr` 4,5 M, `rawBufferLoad` 4,2 M |
+| Qué tienen los tres de ×20 | Medias precisiones: `v_mul_f16` 29, `v_cvt_f16_f32` 25, `v_pack_b32_f16` 23, `v_fmac_f16` 18, `v_add_f16` 15, `v_pk_fma_f16` 13… (P8 de la fase 14: 45-65 por operación) |
+
+Corrige la fase 14 en dos cosas: en el título el factor medio es ×2,6, no
+el ×4,6 de los programas de prueba; y el peso no está en P1/P2
+(descriptores y búferes: los `UMin` son el 4,9 % del trabajo) sino en
+**P6 (`v_mul_legacy`) para todos los shaders y en P8 (f16) para los más
+pesados de píxel**.
+
+### Lo que entra
+
+Tres bits nuevos de `LARP_SHADER_OPT` (el interruptor de las pasadas de
+limpieza, que ya está en `larp_shader::SWITCHES` y cuyo valor leído entra
+en la clave de la caché de traducciones, `shader_cache.rs:80-89`: A/B no
+mezcla shaders). Sin la variable, todos activos.
+
+| Cambio | Interruptor | Comprobado |
+|---|---|---|
+| **Pasada `BITS` (128)**, `emit/bitcode/opt.rs` (`known`, `decided`). Lo que se sabe de los bits de un valor de 32 bits antes de ejecutar (los de una constante; los que dejan un `and`, un `or`, un desplazamiento por constante, una suma, un `select`, un `UMin`) decide una instrucción sobre él: un `UMin` con una cota bajo la que el valor ya está es el valor; una comparación entera con una sola respuesta es esa respuesta; el bit alto desplazado y comparado con 0 es una comparación de signo. Quita: el `UMin(…, 2^31-64)` de cada lectura de las tablas del host (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`, el directorio de memoria: el desplazamiento es un índice ya acotado por 4 u 8); el `UMin` al final del heap de un índice que ya pasó el del final de las ranuras del título; el arreglo de ±0 de `v_max/min_f32` cuando un operando es una constante distinta de cero (la pregunta «¿son ceros los dos?» tiene una respuesta); el `lshr 31` + `icmp` del bit «está en el heap» (queda un `icmp slt`); parte de `v_bfe` | `LARP_SHADER_OPT` sin el bit 128 (p. ej. `895`) | `spirv_run` (abajo): 2.112 traducciones distintas, 382.848 ejecuciones por lado, iguales. Ningún invariante del host: es aritmética sobre constantes de la propia traducción |
+| **`SLOT` (256)**, `lower.rs` `listed_shift`. Donde el heap del host acaba en el último dword de la tabla de desplazamientos (2^21 vistas: AMD, y la RX 9060 XT del usuario), el desplazamiento de una vista de shader leída por una lista se lee en la ranura de la que se hace el handle (`UMin(ranura, fin del heap)`, la misma instrucción) y no en `UMin(palabra, 2^21-1)` aparte. Es el mismo dword salvo cuando la palabra nombra bytes del heap, y entonces el dword leído no se usa | sin el bit 256 | `spirv_run` con los límites de un heap de 2^21. Tampoco depende del host: la condición (`view_heap_limit() == SLOT_STRIDES_COUNT - 1`) se mira al traducir. En hosts de 1.000.000 de vistas (NVIDIA) no cambia nada |
+| **`HALF` (512)**, `lower.rs` `f16_bits_short`. El redondeo de un resultado f32 a f16 sobre los bits, que hacen todas las operaciones de media precisión, por un solo camino para mitades normales y denormales (la mantisa con su bit oculto, desplazada 13 o más y redondeada, más el exponente) en vez de calcular los dos y elegir. 15 instrucciones menos por operación f16 (`v_add/mul/fmac_f16` 50 → 35, `v_cvt_f16_f32` 45 → 30). De paso no deja desplazamientos por 32 o más en la rama no elegida | sin el bit 512 | **Todos los f32, los dos modos de redondeo**: `tests/f16_rounding.rs` compara las dos fórmulas para los 2^32 valores (26 s en release; 0 diferencias). Que el código emitido es esa fórmula: `spirv_run` ejecuta los 171 programas de opcodes f16 por las dos traducciones con 1.920 valores alrededor de cada borde de una mitad además de los generales |
+| `shader_cost --view-heap <ranuras>`: traduce con los límites que pone `larp-gpu` para un heap de ese tamaño, para contar lo que el host traduce de verdad | — | Tabla de abajo |
+
+### Recuento (`shader_cost --fixtures`, 729 programas de prueba)
+
+Trabajo DXIL / trabajo SPIR-V tras `dxil-spirv`; consola 4.028.
+
+| `LARP_SHADER_OPT` | sin límites (offline) | heap de 2^21 (AMD) | heap de 1.000.000 (NVIDIA) |
+|---|---|---|---|
+| 127 (antes) | 18.428 / 27.941 | 18.455 / 27.968 | 19.168 / 28.681 |
+| 255 (+`BITS`) | 16.247 / 26.463 | 16.272 / 26.488 | 16.984 / 27.200 |
+| 383 (+`SLOT` solo) | 18.428 / 27.941 | 18.455 / 27.968 | 19.168 / 28.681 |
+| 639 (+`HALF` solo) | 17.591 / 27.104 | 17.618 / 27.131 | 18.331 / 27.844 |
+| sin variable (todo) | **15.410 / 25.626** | **15.432 / 25.648** | **16.147 / 26.363** |
+
+−16,4 % de trabajo DXIL en los programas de prueba (×4,57 → ×3,83). Los
+`dx.op` de handles no cambian (5.791): no se quitó ningún handle. `UMin`
+en el heap de 2^21: 3.009 → 1.668. `SLOT` ahorra 3 instrucciones aquí (los
+programas de prueba casi solo escriben por vistas de escritura, que ya
+compartían el `UMin`); lo que valga en el título lo dirá la medida del PC
+de Linux. **Estos porcentajes no son los del título**: allí los `UMin`
+son el 4,9 % y las operaciones f16 pesan en unos pocos shaders.
+
+### La prueba de equivalencia (`tests/spirv_run.rs`)
+
+Qué se buscó antes: el repo no tiene intérprete del IR ni del DXIL
+(`opt.rs` solo se prueba por determinismo; `emit/buffer_tests.rs` ejecuta
+en D3D12, solo Windows); `amber` (Google) no está empaquetado en Ubuntu
+24.04. Sí lo está `lavapipe` (`mesa-vulkan-drivers` 25.2.8, Vulkan por
+CPU), y `ash` ya estaba en el `Cargo.lock` (`apps/larp`). La prueba:
+
+- Traduce los programas de cómputo de `dxil_spirv` (696 de un opcode y
+  los escritos) con dos ajustes de `LARP_SHADER_OPT` (por defecto 127
+  contra 1023; `LARP_RUN_OLD`/`LARP_RUN_NEW` para otros), en un proceso
+  hijo cada uno porque la variable se lee una vez por proceso; convierte
+  cada DXIL con `dxil-spirv` y ejecuta los dos en el mismo dispositivo
+  Vulkan con las mismas entradas; compara byte a byte todo lo que un
+  programa puede escribir (las 48 vistas, la vista del heap, el búfer de
+  faltas, las vistas raíz del título).
+- Entradas: para los de un opcode, 26 números que la aritmética trata
+  aparte (±0, denormales, infinitos, NaN quietos y señalizadores,
+  desplazamientos 31/32/33…) por parejas y aleatorios; para los escritos,
+  índices y desplazamientos pequeños y otros que ningún búfer tiene.
+- **Estados del host, incluidos los que un host no produce**: ranuras sin
+  desplazamiento; con desplazamientos de 0 a 12 bytes; bytes nombrados
+  por su sitio en la vista del heap; mezcla; **ranuras más allá del
+  heap**; **sitios más allá de la vista del heap**; **desplazamientos
+  cerca de 2^32**. Un clamp que se quite tiene que haber estado bajo su
+  cota también ahí.
+- Tres configuraciones de límites: ninguna, heap de 2^21 y de 1.000.000.
+- Resultado aquí (llvmpipe, LLVM 20.1.2): **2.112 traducciones que
+  difieren entre los dos ajustes, 382.848 ejecuciones por lado, todas
+  iguales**; 24 traducciones idénticas en bytes; no ejecutadas: 12 que
+  muestrean o leen imágenes (compartirían el enlace de los búferes en
+  este arnés) y 21 que preguntan a su onda o son de ondas de 64 (las
+  ondas de lavapipe son de 8 carriles; esas traducciones son para hosts de
+  32 o 64 y allí dan resultados distintos de una ejecución a otra, lo
+  mismo la vieja que la nueva).
+- Que la prueba muerde: con el `UMin` de las lecturas quitado sin prueba
+  (mutante), el proceso muere de un fallo de segmento en los estados
+  fuera de rango; con la constante de redondeo de `f16_bits_short`
+  cambiada, 36 programas f16 dan diferencias.
+
+Qué no es: no compara con la consola (eso son los bytes esperados de
+`buffer_tests.rs`, en D3D12 y tarjeta real) ni ejecuta en la tarjeta del
+usuario; los enlaces son los del arnés (toda vista raíz como dirección),
+no los de vkd3d-proton.
+
+### Lo que NO se quitó, y por qué (P1/P2 por invariante del host)
+
+El plan de la fase 14 proponía quitar del shader lo que el host garantiza
+(el `UMin` de cada handle sacado de una lista; la comprobación de
+desborde y el `UMin` final de un acceso con desplazamiento constante). Se
+miró quién garantiza cada cosa en `larp-gpu`, y **el invariante no se
+sostiene hoy**:
+
+- Las palabras de una lista las escribe el host y son ranuras del heap o
+  sitios en la vista del heap (`draw.rs` `stage_lists`, 4974-5258; lo que
+  pasa del tamaño de la tabla se rellena con la ranura nula,
+  `draw.rs:5116-5118`). Pero el shader encuentra su lista por el dword de
+  datos de usuario, y **si el título no puso esa tabla el dword es 0**
+  (`draw.rs:2673-2679`, «a shader reads one the title did not set, it
+  reads 0»; `stage_lists` salta la tabla, `draw.rs:5019-5021`) y si la
+  tabla es de otro heap es su desplazamiento (`draw.rs:2658-2659`). El
+  shader lee entonces como lista lo que haya en ese sitio del trozo de
+  memoria «scratch», que **no contiene solo listas**: lo comparten las
+  constantes, los vértices generados y las tablas de trazado de rayos
+  (`host.rs:11590-11615`; `draw.rs:1423`, `1562`, `1843`, `2211`, `6388`;
+  `rt.rs:2855`, `3044`).
+- Hoy ese caso acaba en la ranura nula por el `UMin` del handle
+  (`shader.rs:703-709`) y en un desplazamiento acotado por el `UMin` de
+  `shader.rs:487-496`. Sin ellos, un índice cualquiera: es la avería que
+  `descriptor/host.rs:290-295` describe (fallo de página y dispositivo
+  retirado en AMD, cuelgue en NVIDIA).
+- Lo mismo las entradas que el programa elige con un índice que calcula:
+  el host no escribe las que pasan de `LIST_MOST` (`draw.rs:5071-5072`).
+
+Por eso se quedan: el `UMin` de cada handle del heap, el de los índices
+que el programa calcula (`lower.rs` `heap_slot`), el de muestreadores
+(2.047), `shifted` entero y el `UMin` final de cada acceso. Quitar los de
+entradas fijas exige antes que el host dé una lista de ranuras nulas a
+toda tabla de vistas que el título no puso, y una prueba de dispositivo
+que lo ejerza: cambia el camino por draw de `draw.rs`, que aquí no se
+puede ejecutar. Ganancia que queda ahí: 1 instrucción por descriptor y
+bloque y hasta 3 por acceso de desplazamiento constante.
+
+### P3, P6 y P7, uno por uno
+
+| Patrón | Qué se hizo |
+|---|---|
+| P3, CBV raíz con desplazamiento constante (3 `icmp` + 3 `select`) | Ya lo plegaba la pasada `FOLD` (constantes): con desplazamiento constante no quedan. Con desplazamiento calculado hacen falta |
+| `v_max/min_f32` | Con un operando constante distinto de cero, el arreglo de ±0 desaparece (`BITS`): es lógica entera con una sola respuesta, igual para toda entrada. Con constante 0 (el `max(x, 0)` corriente) el arreglo es necesario: el host puede dar cualquiera de los dos ceros |
+| `v_med3_f32` | No entra. Con dos cotas constantes distintas de cero se demuestra igual a `min(max(x, lo), hi)` si `FMin`/`FMax` devuelven uno de sus operandos; pero el caso corriente es `clamp(x, 0, 1)`, y con una cota 0 el resultado depende de qué cero elige cada operación del host: no es demostrable. Para una fase con tolerancia declarada |
+| `v_bfe_u32` / `v_bfe_i32` | Con desplazamiento y ancho constantes ya se plegaban; con registros, 9 → 7 y 16 → 13 por lo que `BITS` sabe de `and 31` |
+| **`v_mul_legacy_f32`** (la más frecuente del título) | **No tiene forma más corta con los mismos bits**: `(a == 0 ∨ b == 0) ? +0 : a·b` no se deduce del producto (un desbordamiento por abajo da ±0 sin operando cero), y la prueba entera equivalente no da lo mismo en hosts que tratan los denormales como cero en la comparación. Lo que ya se hace: producto por sí mismo sin arreglo, factor constante con una comparación menos, comparaciones compartidas por la pasada `REUSE`. Quitar el arreglo cambia el resultado cuando un factor es 0 y el otro infinito o NaN (0 → NaN) y el signo del cero: es exactamente la clase de cambio del FMA. No entra sin tolerancia declarada y prueba de imagen |
+| P7, cubos | No entra: la cara la elige el host al muestrear y no hay igualdad exacta que demostrar. Documentado para la fase con tolerancia. En los 11 pesados no aparece `v_cube*` entre las 60 instrucciones más frecuentes |
+
+### Qué mide el usuario
+
+Nada que configurar: sin `LARP_SHADER_OPT` va todo. El primer arranque
+retraduce (una vez). Para A/B: `LARP_SHADER_OPT=127` es la traducción de
+antes (otra retraducción, y otra al quitarla: la caché guarda cada ajuste
+aparte). La línea a comparar es la de siempre (`times between presents
+over the run`) y, con `LARP_CARD_TIMES`, los ms de `7115e46a79c78f98`,
+`659fe9cae59dbd88` y `59b1ba494f18c894`, que son los que tienen f16.
+**No se afirma ninguna ganancia en ms**: aquí solo se cuentan
+instrucciones, y RADV puede ya simplificar parte.
+
+### Siguiente paso, con lo que haría falta
+
+Por orden de lo que la medida real dice que pesa:
+
+1. **`v_mul_legacy` (≈ un cuarto del trabajo DXIL del título).** No hay
+   atajo exacto. Dos caminos: (a) análisis de valores que pruebe que el
+   otro factor es finito y que el signo del cero no se observa, shader a
+   shader (grande; sin garantía de cubrir mucho); (b) tolerancia
+   declarada por el usuario («0·∞ puede ser NaN») con prueba de imagen
+   byte a byte en escenas reales y marcha atrás por `LARP_SHADER_*`.
+   Necesita la decisión del usuario y capturas A/B en su tarjeta.
+2. **f16 nativo (P8).** Tras esta fase una operación f16 son ~35
+   instrucciones; con el tipo `half` de DXIL (16 bits nativos) serían 1-3,
+   pero el redondeo y los denormales de cada host no están garantizados.
+   Necesita una prueba de dispositivo por opcode f16 que compare con los
+   bytes de consola en las dos tarjetas (`buffer_tests.rs` ya tiene la
+   forma), y entonces es exacto donde la prueba pase.
+3. **Tablas nativas (P1 de raíz) / la palabra de lista con el
+   desplazamiento dentro.** Quita la lectura dependiente de
+   `SLOT_SHIFTS` y el `UMin` (la ranura enmascarada a 21 bits ya está
+   bajo el fin del heap de 2^21). Necesita: cambiar el formato de la
+   palabra en `draw.rs`/`descriptor/host.rs` y el traductor a la vez, la
+   lista nula para tablas sin poner (arriba), y pruebas de dispositivo en
+   Windows. Es CPU por draw: medir con `LARP_FRAME_COSTS`.
+4. **Memoria por punteros (P5) y SPIR-V directo**: solo en el camino
+   Vulkan propio (`docs/vulkan.md`, etapas 1-3); `global_load_dword` son
+   185 en los 11 pesados, casi todos en uno de cómputo (`6d7fe774…`).
+
+### No se hizo, y por qué
+
+- **Quitar comprobaciones por invariante del host**: el invariante tiene
+  un agujero (arriba) y cerrarlo toca el camino por draw sin poder
+  ejecutarlo aquí.
+- **`v_med3`, cubos, `v_mul_legacy`**: no son idénticos bit a bit.
+- **Ejecutar programas con imágenes o de ondas de 64 en `spirv_run`**: el
+  arnés no enlaza imágenes y lavapipe no tiene ondas de 32/64.
+- **GitHub Actions**: no se usa.

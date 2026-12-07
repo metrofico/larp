@@ -336,6 +336,7 @@ dependencies = [
 name = "larp-shader"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "blake3",
  "larp-game",
  "larp-tracy",

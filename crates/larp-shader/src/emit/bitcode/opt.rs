@@ -36,6 +36,15 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`BITS`]: what is known of a 32-bit value's bits before the program
+//!   runs (a constant's, those a shift, a mask or a clamp leaves) decides
+//!   an instruction over it: an unsigned minimum with a bound the value is
+//!   already under is the value (the offset of a read of the host's tables,
+//!   clamped as every buffer offset is; a view index clamped to the heap's
+//!   end after the end of the title's slots), and a compare with one answer
+//!   is that answer (`v_max_f32` asks whether both operands are zeros, and
+//!   one is a constant that is not). A value's top bit shifted down and
+//!   tested is a compare of its sign.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -66,10 +75,19 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// What a value's known bits decide of a clamp or a compare over it.
+pub const BITS: u32 = 128;
+/// Not a pass over the module: the lowering reads a view's shift at the
+/// slot its handle is made from, where the heap's end is the table's
+/// (`lower.rs`, `listed_shift`).
+pub const SLOT: u32 = 256;
+/// Not a pass over the module: the lowering rounds a result to 16 bits in
+/// fewer instructions (`lower.rs`, `f16_bits_short`).
+pub const HALF: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | BITS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | SLOT | HALF;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -366,6 +384,35 @@ impl Facts {
     }
 }
 
+/// `dx.op.binary`'s opcode of the unsigned minimum.
+const UMIN: u64 = 40;
+
+/// [`BITS`]: what is known of a 32-bit value before the program runs: the
+/// bits that are 0 in it, the bits that are 1, and the most it is as an
+/// unsigned number. (The least it is: `ones`.)
+#[derive(Clone, Copy)]
+struct Known {
+    zeros: u32,
+    ones: u32,
+    most: u32,
+}
+
+impl Known {
+    const NOTHING: Known = Known { zeros: 0, ones: 0, most: u32::MAX };
+
+    fn of(k: u32) -> Self {
+        Known { zeros: !k, ones: k, most: k }
+    }
+
+    /// The same with what its parts say of each other: a value is not above
+    /// the bits that may be set in it, and has none above its most.
+    fn tightened(self) -> Self {
+        let most = self.most.min(!self.zeros);
+        let above = if most == 0 { u32::MAX } else { !(u32::MAX >> most.leading_zeros()) };
+        Known { zeros: self.zeros | above, ones: self.ones, most }
+    }
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
@@ -451,7 +498,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | BITS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -840,6 +887,113 @@ impl Module {
         }
     }
 
+    /// [`BITS`]: what is known of the 32-bit integer `v`, looking `depth`
+    /// instructions up from it. `minimum`: the function of [`UMIN`].
+    fn known(&self, v: V, minimum: u32, depth: u32) -> Known {
+        if let Some((32, k)) = self.int_k(v) {
+            return Known::of(k as u32);
+        }
+        let V::Inst(i) = v else { return Known::NOTHING };
+        if depth == 0 || self.int_bits(self.insts[i as usize].ty) != Some(32) {
+            return Known::NOTHING;
+        }
+        let of = |v: V| self.known(v, minimum, depth - 1);
+        // A shift's amount, where it is a constant below the width.
+        let amount = |v: V| self.int_k(v).map(|k| k.1).filter(|&k| k < 32).map(|k| k as u32);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                let (a, b) = (of(*a), of(*b));
+                Known { zeros: a.zeros | b.zeros, ones: a.ones & b.ones, most: a.most.min(b.most) }.tightened()
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let (a, b) = (of(*a), of(*b));
+                Known { zeros: a.zeros & b.zeros, ones: a.ones | b.ones, most: u32::MAX }.tightened()
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let (a, b) = (of(*a), of(*b));
+                Known { zeros: 0, ones: 0, most: a.most.saturating_add(b.most) }.tightened()
+            }
+            Op::Bin(Bin::Shl, a, k) => {
+                let Some(k) = amount(*k) else { return Known::NOTHING };
+                let a = of(*a);
+                let most = if a.most.leading_zeros() >= k { a.most << k } else { u32::MAX };
+                Known { zeros: a.zeros << k | !(u32::MAX << k), ones: a.ones << k, most }.tightened()
+            }
+            Op::Bin(Bin::LShr, a, k) => {
+                let Some(k) = amount(*k) else { return Known::NOTHING };
+                let a = of(*a);
+                Known { zeros: a.zeros >> k | !(u32::MAX >> k), ones: a.ones >> k, most: a.most >> k }.tightened()
+            }
+            // One of its two values.
+            Op::Select(_, t, f) => {
+                let (t, f) = (of(*t), of(*f));
+                Known { zeros: t.zeros & f.zeros, ones: t.ones & f.ones, most: t.most.max(f.most) }.tightened()
+            }
+            // One of its two operands, and not above either.
+            Op::Call(f, args) if *f == minimum && args.len() == 3 && self.int_k(args[0]).is_some_and(|k| k.1 == UMIN) => {
+                let (a, b) = (of(args[1]), of(args[2]));
+                Known { zeros: a.zeros & b.zeros, ones: a.ones & b.ones, most: a.most.min(b.most) }.tightened()
+            }
+            _ => Known::NOTHING,
+        }
+    }
+
+    /// [`BITS`]: the value instruction `i` is known to have without it, if
+    /// any; or gives `i` a simpler form (`changed` says so). `minimum`: the
+    /// function of [`UMIN`].
+    fn decided(&mut self, i: u32, minimum: u32, changed: &mut bool) -> Option<V> {
+        const DEPTH: u32 = 6;
+        if let Op::Call(f, args) = &self.insts[i as usize].op {
+            if *f != minimum || args.len() != 3 || self.int_k(args[0]).is_none_or(|k| k.1 != UMIN) {
+                return None;
+            }
+            let (x, y) = (args[1], args[2]);
+            let (a, b) = (self.known(x, minimum, DEPTH), self.known(y, minimum, DEPTH));
+            // (A value is at least the bits known set in it.)
+            return if a.most <= b.ones {
+                Some(x)
+            } else if b.most <= a.ones {
+                Some(y)
+            } else {
+                None
+            };
+        }
+        let Op::Cmp(p, x, y) = self.insts[i as usize].op else {
+            return None;
+        };
+        if !(pred::EQ..=pred::SLE).contains(&p) || self.int_bits(self.type_of(x)) != Some(32) {
+            return None;
+        }
+        // The top bit, shifted down and tested: the sign.
+        if matches!(p, pred::EQ | pred::NE)
+            && self.int_k(y).is_some_and(|k| k.1 == 0)
+            && let V::Inst(z) = x
+            && let Op::Bin(Bin::LShr, value, by) = self.insts[z as usize].op
+            && self.int_k(by).is_some_and(|k| k.1 == 31)
+        {
+            let sign = if p == pred::NE { pred::SLT } else { pred::SGE };
+            self.insts[i as usize].op = Op::Cmp(sign, value, y);
+            *changed = true;
+            return None;
+        }
+        let (a, b) = (self.known(x, minimum, DEPTH), self.known(y, minimum, DEPTH));
+        let differ = a.ones & b.zeros != 0 || a.zeros & b.ones != 0;
+        let holds = match p {
+            pred::EQ if differ => false,
+            pred::NE if differ => true,
+            pred::IULT if a.most < b.ones => true,
+            pred::IULT if a.ones >= b.most => false,
+            pred::IULE if a.most <= b.ones => true,
+            pred::IULE if a.ones > b.most => false,
+            pred::IUGT if a.ones > b.most => true,
+            pred::IUGT if a.most <= b.ones => false,
+            pred::IUGE if a.ones >= b.most => true,
+            pred::IUGE if a.most < b.ones => false,
+            _ => return None,
+        };
+        Some(self.bool(holds))
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -958,6 +1112,10 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        // [`BITS`]: the function `dx.op.binary` of 32-bit integers, whose
+        // opcode 40 is the unsigned minimum (none: no call to look at).
+        let minimum = (passes & BITS != 0)
+            .then(|| self.funcs.iter().position(|f| f.name == "dx.op.binary.i32").map_or(u32::MAX, |f| f as u32));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1100,6 +1258,13 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if let Some(minimum) = minimum
+                    && let Some(v) = self.decided(i, minimum, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;

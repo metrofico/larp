@@ -4924,6 +4924,9 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if super::shader_opt() & super::bitcode::opt::HALF != 0 {
+            return self.f16_bits_short(f, rtz);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4986,6 +4989,75 @@ impl<'a> Lower<'a> {
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] in fewer instructions, the same bits for every `f`
+    /// (`tests/f16_rounding.rs` runs both over every f32). One path for
+    /// normal and denormal halves: the mantissa with its hidden bit, shifted
+    /// right by 13 (a normal half) or by more (a denormal one; by 31 from
+    /// where nothing is left, which also takes an f32 denormal to zero) and
+    /// rounded on the bits shifted out, plus the half's exponent less one
+    /// (the hidden bit is its unit). An overflow and an infinity are both
+    /// past the largest half, where the result stops.
+    fn f16_bits_short(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // (`dx.op.binary`: 37 the signed maximum, 40 the unsigned minimum)
+        let most = |l: &mut Self, a: V, b: V| l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[a, b]);
+        let least = |l: &mut Self, a: V, b: V| l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, b]);
+        let (k13, k16, k23, zero, one) = (k(self, 13), k(self, 16), k(self, 23), k(self, 0), k(self, 1));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let e = self.s.m.bin(c, Bin::LShr, a, k23);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let mant = self.s.m.bin(c, Bin::And, a, frac);
+        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
+        // The shift: 13 from the least normal half's exponent (113) up,
+        // one more for each below, 31 at most.
+        let (k126, k31) = (k(self, 126), k(self, 31));
+        let s = self.s.m.bin(c, Bin::Sub, k126, e);
+        let s = most(self, s, k13);
+        let s = least(self, s, k31);
+        let k113 = k(self, 113);
+        let base = self.s.m.bin(c, Bin::Sub, e, k113);
+        let base = most(self, base, zero);
+        let k10 = k(self, 10);
+        let base = self.s.m.bin(c, Bin::Shl, base, k10);
+        let q = self.s.m.bin(c, Bin::LShr, mant, s);
+        let infinity = k(self, 0x7F80_0000);
+        let r = if rtz {
+            let r = self.s.m.bin(c, Bin::Add, q, base);
+            let big = k(self, 0x7BFF);
+            let r = least(self, r, big);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            let inf = k(self, 0x7C00);
+            self.s.m.select(c, is_inf, inf, r)
+        } else {
+            // To nearest even: half of the last place kept, less one, and
+            // the last bit kept, added before the shift.
+            let lsb = self.s.m.bin(c, Bin::And, q, one);
+            let k32 = k(self, 32);
+            let left = self.s.m.bin(c, Bin::Sub, k32, s);
+            let half = self.s.m.bin(c, Bin::LShr, m, left);
+            let up = self.s.m.bin(c, Bin::Add, mant, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            let r = self.s.m.bin(c, Bin::LShr, up, s);
+            let r = self.s.m.bin(c, Bin::Add, r, base);
+            let inf = k(self, 0x7C00);
+            least(self, r, inf)
+        };
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
@@ -8135,7 +8207,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let shift = self.view_shift(src, true)?;
             let mut raw = Vec::new();
             for k in 0..count {
                 let b = self.cur;
@@ -8180,7 +8252,7 @@ impl<'a> Lower<'a> {
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let shift = self.view_shift(src, true)?;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -8539,7 +8611,7 @@ impl<'a> Lower<'a> {
                 // Not the bytes the host's raw view begins early by
                 // (`view_shift`; a null view counts none).
                 if props.0 & 0xFF == 11
-                    && let Some(shift) = self.view_shift(&src)?
+                    && let Some(shift) = self.view_shift(&src, props == (11, 0))?
                 {
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
@@ -9667,8 +9739,9 @@ impl<'a> Lower<'a> {
     /// descriptor from a table or the view heap: read from the host's table
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
-    /// descriptors.
-    fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    /// descriptors. `shader_view`: the access is through the raw handle of
+    /// a shader view (properties `(11, 0)`, [`Self::listed`]).
+    fn view_shift(&mut self, src: &Source, shader_view: bool) -> Result<Option<V>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
@@ -9677,7 +9750,7 @@ impl<'a> Lower<'a> {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift(src, index, shader_view);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -9687,19 +9760,33 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift(src, index, shader_view)))
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    fn listed_shift(&mut self, src: &Source, index: V, shader_view: bool) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let (in_heap, slot, offset) = self.in_heap(index);
+        // Where the heap ends at the table's last dword, the clamp of a
+        // shader view's slot (`Shader::heap_handle`) is the table's too,
+        // and the read is at the slot the handle is made from: the word's,
+        // but where it names bytes in the heap view, and the dword read
+        // then is not taken. (Any other raw handle is made from the word
+        // itself, whose clamp is the table's already.)
+        let limit = super::shader::view_heap_limit();
+        let at = if shader_view && limit == super::shader::SLOT_STRIDES_COUNT - 1 && super::shader_opt() & super::bitcode::opt::SLOT != 0 {
+            let end = self.s.m.i32(limit);
+            let i32t = self.s.t.i32;
+            self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, end])
+        } else {
+            index
+        };
+        let shift = self.shift_at(at);
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -13785,7 +13872,7 @@ impl<'a> Lower<'a> {
         // no stride the code or the host knows, and stops below.)
         if (!typed || format.is_some())
             && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
+            && let Some(shift) = self.view_shift(src, !uav)?
         {
             off = self.shifted(off, shift);
         }

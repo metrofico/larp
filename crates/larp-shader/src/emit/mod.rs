@@ -188,6 +188,11 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 a clamp or a compare that what is known of a value's bits
+///   decides.
+///   256 a view's shift read at the slot its handle is made from (where
+///   the host's view heap ends at the table's last dword).
+///   512 a result rounded to a 16-bit float in fewer instructions.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

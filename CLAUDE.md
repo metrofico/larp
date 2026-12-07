@@ -76,6 +76,15 @@ Prohibido:
   `LARP_DXIL_SPIRV=/ruta/dxil-spirv cargo test -p larp-shader --test dxil_spirv -- --ignored`.
   Lo que falla y se acepta está en
   `crates/larp-shader/tests/dxil_spirv/known.txt`.
+- Dos ajustes del traductor (`LARP_SHADER_OPT`) ejecutados uno contra
+  otro, byte a byte, en un dispositivo Vulkan (aquí `lavapipe`: paquete
+  `mesa-vulkan-drivers`; además `dxil-spirv`, `llvm-mc` y `llvm-objcopy`):
+  `LARP_DXIL_SPIRV=/ruta/dxil-spirv cargo test --release -p larp-shader
+  --test spirv_run -- --ignored settings_run_alike --nocapture` (dos
+  minutos). Es la prueba que debe pasar todo cambio de la traducción que
+  diga dar los mismos bits (`docs/fork.md`, fase 15). El redondeo a f16,
+  para todos los f32: `cargo test --release -p larp-shader --test
+  f16_rounding -- --ignored`.
 - Cuánto abulta una traducción frente al programa de consola
   (instrucciones por clase, DXIL y, con `dxil-spirv`, SPIR-V; necesita
   `llvm-bcanalyzer`): `cargo run --release -p larp-shader --example
