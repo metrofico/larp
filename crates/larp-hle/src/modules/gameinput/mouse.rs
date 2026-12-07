@@ -1794,7 +1794,9 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
 /// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// the mouse, which has no key cap, and the I / J / K / L keys `mnk_pad`
+/// always reads for them: the prompts show those, as a pad's "R" names no
+/// key. A direction whose key is bound to a button keeps the stick's picture.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -1843,6 +1845,9 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             then(first, &[vk])
         }
     };
+    let look = |vk: u8| -> Vec<u8> {
+        if cfg.buttons.iter().any(|&(k, _)| k == vk) { Vec::new() } else { vec![vk] }
+    };
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
@@ -1865,6 +1870,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, one(cfg.move_down)),
         (C::LeftStickLeft, one(cfg.move_left)),
         (C::LeftStickRight, one(cfg.move_right)),
+        (C::RightStickUp, look(b'I')),
+        (C::RightStickDown, look(b'K')),
+        (C::RightStickLeft, look(b'J')),
+        (C::RightStickRight, look(b'L')),
     ]
 }
 
@@ -3131,8 +3140,9 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        // The mouse is the right stick, and I / J / K / L: the prompts name those.
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
     }
 
     #[test]
