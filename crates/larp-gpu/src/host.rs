@@ -204,6 +204,33 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+/// Since the last frame line, with `LARP_CARD_TIMES`: microseconds the
+/// submitting thread was in each part of [`Host::texture_send`] (the
+/// "texture sends" stage of a submission): the mip handles' look at the
+/// card's memory and their copies, the drain of the texture events (its
+/// textures made, its list recorded and sent, its slots made), the slots
+/// that were due, the slots whose linger ended.
+static TEXTURE_SEND_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With `LARP_CARD_TIMES`, for the frame line: [`TEXTURE_SEND_US`] per
+/// frame.
+fn texture_send_line(frames: f64) {
+    let us = TEXTURE_SEND_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if !crate::cardzones::times() {
+        return;
+    }
+    let ms = |us: u64| us as f64 / 1e3 / frames;
+    tracing::info!(
+        "the submissions' texture sends by part (LARP_CARD_TIMES), per frame: the mip handles' look and copies {:.2} ms, \
+         the texture events' drain (textures made, the uploads' list recorded and sent, its slots made) {:.2} ms, slots \
+         that were due {:.2} ms, slots whose linger ended {:.2} ms",
+        ms(us[0]),
+        ms(us[1]),
+        ms(us[2]),
+        ms(us[3]),
+    );
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -7395,12 +7422,24 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        // With the card's sums: the stage's time by its parts
+        // ([`texture_send_line`]).
+        let mut since = crate::cardzones::times().then(std::time::Instant::now);
+        let mut part = |at: usize| {
+            if let Some(since) = &mut since {
+                let now = std::time::Instant::now();
+                TEXTURE_SEND_US[at].fetch_add((now - *since).as_micros() as u64, Ordering::Relaxed);
+                *since = now;
+            }
+        };
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        part(0);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        part(1);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -7410,6 +7449,7 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        part(2);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -7426,6 +7466,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        part(3);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -13366,6 +13407,7 @@ impl Meter {
         crate::heapfeed::line(frames);
         copy_line(frames);
         crate::shadow::uploads_line(frames);
+        texture_send_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
