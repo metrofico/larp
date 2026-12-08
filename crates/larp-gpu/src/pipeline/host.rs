@@ -381,6 +381,10 @@ pub(crate) struct Plan {
     /// The user-data entry that holds structure view k's title address:
     /// (root parameter, dword).
     pub(crate) structure_user: [Option<(u8, u32)>; larp_shader::emit::sites::RTAS_VIEWS as usize],
+    /// The user-data dword that takes the number of a dispatch's first
+    /// thread group (`larp_shader::emit::USER_GROUP_BASE`), if the program
+    /// reads one.
+    pub(crate) group_base: Option<u32>,
     /// The used-resource entries read through tables.
     pub(crate) table_used: Vec<larp_shader::UsedResource>,
     /// The tables whose user-data dword the stage reads or whose entries it
@@ -421,7 +425,7 @@ pub(crate) struct TablePlan {
 impl Plan {
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_GROUP_BASE, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -501,6 +505,7 @@ impl Plan {
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
             structure_user,
+            group_base: host.user_data.iter().find(|u| u.root == RootType::Other(USER_GROUP_BASE)).map(|u| u.index),
             table_used,
             tables,
         }
@@ -535,8 +540,11 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
+    /// Its shaders, for reports of slow submissions; and a number no other
+    /// host pipeline of the run has, by which a list knows it noted the
+    /// name (`HostList::used_host_pipeline`).
     pub(crate) name: String,
+    pub(crate) id: u64,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -812,6 +820,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                id: crate::host::fresh_id(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -874,6 +883,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                id: crate::host::fresh_id(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1003,6 +1013,7 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
+            id: crate::host::fresh_id(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

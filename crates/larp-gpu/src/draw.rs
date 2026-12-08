@@ -752,17 +752,18 @@ struct Scratch {
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     /// [`State::table_lists`]: the words of the stage's own lists, where
-    /// the stage reads each table's list, and the entries one table
-    /// selects.
+    /// the stage reads each table's list, the entries one table selects,
+    /// and those of one table the stage reads a view of its own at.
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -771,6 +772,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -1683,6 +1685,8 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The watched ranges again, in order ([`Watched`]).
+    watched: Watched,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1729,6 +1733,7 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watched.take(was.watch);
             }
         }
         Some(was)
@@ -1748,7 +1753,11 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let at = self.by_watch.entry(picked.watch).or_default();
+        if at.is_empty() {
+            self.watched.put(picked.watch);
+        }
+        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -1789,6 +1798,178 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // their ends too.
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
+}
+
+/// The watched ranges of [`Picks`] (the keys of its `by_watch`) in order,
+/// to find the ones a pass's changes meet without asking every one of
+/// them: the pass asked [`meets`] of each watched range at every frame with
+/// a change, the hottest line of a pass that took some 2 ms a frame on one
+/// recording thread in a 10,000-draw scene (perf capture of 2026-12-07).
+/// `LARP_HEAP_PASS_OLD` asks every one as before.
+///
+/// Kept as (class, start, end). A range's class is from its length
+/// ([`Watched::class`]): one that meets a change begins less than its
+/// class's longest before the change, so a class's ranges that may meet a
+/// change are in order between two beginnings, however long the ranges of
+/// other classes are.
+#[derive(Default)]
+struct Watched(std::collections::BTreeSet<(u8, u64, u64)>);
+
+impl Watched {
+    /// Watched ranges for each change from which finding them in order is
+    /// the shorter way. Timed apart from the title (this file's logic alone,
+    /// a Ryzen 7 5800X; 8,000 ranges of 256 bytes to 64 MiB, 1 to 2 slots
+    /// each, the maps warm): 4 changes 26-33 us asking all and 1.2-3.3 us
+    /// in order, 16 changes 33-35 and 5-7, 64 changes 47-57 and 22-40; from
+    /// 200 changes asking all is the shorter (68-104 against 117-174 us).
+    /// With 40,000 ranges and 16 changes, 160-178 us and 5-23.
+    const FEW: usize = 64;
+
+    /// Lengths of up to 3 more bits than the class before: 0 for an empty
+    /// range, 22 from 2^63.
+    fn class((start, end): (u64, u64)) -> u8 {
+        (u64::BITS - end.saturating_sub(start).leading_zeros()).div_ceil(3) as u8
+    }
+
+    /// The longest range of a class.
+    fn longest(class: u8) -> u64 {
+        1u64.checked_shl(3 * u32::from(class)).map_or(u64::MAX, |above| above - 1)
+    }
+
+    fn put(&mut self, range: (u64, u64)) {
+        self.0.insert((Self::class(range), range.0, range.1));
+    }
+
+    fn take(&mut self, range: (u64, u64)) {
+        self.0.remove(&(Self::class(range), range.0, range.1));
+    }
+
+    /// Gives `met` each range that meets one of `changes` ([`meets`]), once.
+    /// `changes` are of [`joined`] and none of them empty
+    /// (`descriptor::stage::changed` logs none): in order and apart.
+    fn meeting(&self, changes: &[(u64, u64)], mut met: impl FnMut((u64, u64))) {
+        let mut ask = |&(_, start, end): &(u8, u64, u64)| {
+            if meets(changes, (start, end)) {
+                met((start, end));
+            }
+        };
+        // Each class that has a range, from the lowest.
+        let mut next = 0;
+        while let Some(&(class, ..)) = self.0.range((next, 0, 0)..).next() {
+            let longest = Self::longest(class);
+            // Beginnings below `from` were asked for the change before:
+            // the stretches of beginnings are apart, so none is asked twice.
+            let mut from = 0;
+            for &(start, end) in changes {
+                let first = start.saturating_sub(longest).max(from);
+                self.0.range((class, first, 0)..(class, end, 0)).for_each(&mut ask);
+                from = end;
+            }
+            next = class + 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod watched_tests {
+    use super::{Watched, joined, meets};
+
+    /// xorshift64: the same inputs at every run.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A range of up to `2^bits` bytes that begins below `space`; with
+        /// `empty`, sometimes an empty one.
+        fn range(&mut self, space: u64, bits: u32, empty: bool) -> (u64, u64) {
+            let start = self.next() % space;
+            let most = 1u64 << (self.next() % u64::from(bits + 1));
+            let len = self.next() % most;
+            (start, start.saturating_add(if empty { len } else { len + 1 }))
+        }
+    }
+
+    /// What the pass did before: [`meets`] asked of every range.
+    fn asked_of_all(ranges: &std::collections::BTreeSet<(u64, u64)>, changes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        ranges.iter().copied().filter(|&range| meets(changes, range)).collect()
+    }
+
+    fn found(watched: &Watched, changes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut found = Vec::new();
+        watched.meeting(changes, |range| found.push(range));
+        // Each once: no duplicate is taken out here.
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn a_class_holds_the_lengths_up_to_its_longest() {
+        assert_eq!(Watched::class((5, 5)), 0);
+        assert_eq!(Watched::class((9, 5)), 0);
+        assert_eq!(Watched::longest(0), 0);
+        for bits in 0..64 {
+            for len in [1u64 << bits, (1u64 << bits) | ((1u64 << bits) - 1)] {
+                let class = Watched::class((0, len));
+                assert!(len <= Watched::longest(class), "{len:#x}");
+                assert!(len > Watched::longest(class - 1), "{len:#x}");
+            }
+        }
+        assert_eq!(Watched::longest(22), u64::MAX);
+    }
+
+    #[test]
+    fn the_ranges_found_in_order_are_those_asking_each_one_finds() {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut hits = 0;
+        for round in 0..3000 {
+            // Crowded and sparse memory, short and long ranges, few and
+            // many changes.
+            let space = [1 << 12, 1 << 20, 1 << 34, u64::MAX][round % 4];
+            let bits = [4, 12, 24, 40][round / 4 % 4];
+            let mut watched = Watched::default();
+            let mut ranges = std::collections::BTreeSet::new();
+            for _ in 0..random.next() % 400 {
+                let range = random.range(space, bits, true);
+                ranges.insert(range);
+                watched.put(range);
+            }
+            // Some let go, as slots taken leave their range.
+            for range in ranges.clone() {
+                if random.next().is_multiple_of(4) {
+                    ranges.remove(&range);
+                    watched.take(range);
+                }
+            }
+            assert_eq!(watched.0.len(), ranges.len());
+            let told = random.next() % [3, 40, 300][round / 16 % 3] + 1;
+            let changes = joined((0..told).map(|_| random.range(space, bits, false)).collect());
+            let all = asked_of_all(&ranges, &changes);
+            assert_eq!(found(&watched, &changes), all, "round {round}");
+            hits += all.len();
+        }
+        assert!(hits > 10_000, "{hits}");
+    }
+
+    #[test]
+    fn ranges_at_the_ends_of_memory_and_touching_a_change() {
+        let mut watched = Watched::default();
+        let ranges = [(0, 1), (0, u64::MAX), (u64::MAX - 1, u64::MAX), (10, 20), (20, 30), (30, 40), (25, 25), (20, 20)];
+        for range in ranges {
+            watched.put(range);
+        }
+        let all: std::collections::BTreeSet<_> = ranges.into_iter().collect();
+        let told = [vec![(20, 30)], vec![(0, 1)], vec![(u64::MAX - 1, u64::MAX)], vec![(0, u64::MAX)], vec![(19, 21), (29, 31)]];
+        for changes in told {
+            assert_eq!(found(&watched, &changes), asked_of_all(&all, &changes), "{changes:?}");
+        }
+        assert_eq!(found(&watched, &[(20, 30)]), [(0, u64::MAX), (20, 30), (25, 25)]);
+    }
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -3046,7 +3227,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            list.used_host_pipeline(p);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
@@ -3143,9 +3324,7 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table { made.iter().find(|m| m.0 == u.slot) } else { None };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -3579,10 +3758,19 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    if crate::abcycle::on(crate::abcycle::HEAP_PASS_OLD)
+                        || changes.len() * Watched::FEW > picks.by_watch.len()
+                    {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
+                    } else {
+                        // The same ranges, each once, found in order
+                        // ([`Watched`]): another order of `slots`, which
+                        // is sorted below.
+                        picks.watched.meeting(&changes, |watch| slots.extend(picks.by_watch[&watch].iter().copied()));
                     }
                 }
                 why[0] = written as u64;
@@ -4940,13 +5128,15 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -4956,7 +5146,7 @@ impl State {
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
     /// stage's own lists, where it reads each table's list, the entries a
-    /// table selects.
+    /// table selects, those of a table it reads a view of its own at.
     ///
     /// A table's list is built at the first bind that reads it and found at
     /// later ones ([`State::stand`]). The stage reads it as it is, unless it
@@ -4977,7 +5167,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>, &mut Vec<(u32, ResourceType)>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5092,15 +5282,18 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
+            // (A program that takes no entry of the table so has none: the
+            // list's such entries are not looked at.)
+            viewed.clear();
+            if table_plan.every_slot || !table_plan.slot_bits.is_empty() {
+                let taken = built.bytes.iter().filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+                });
+                viewed.extend(taken.filter_map(|&k| {
+                    Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
+                }));
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5139,7 +5332,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6820,9 +7013,7 @@ fn split_report(frames: f64) {
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
+    Some((param, stage.plan.group_base?))
 }
 
 /// The host command signature for one argument of `kind` with records

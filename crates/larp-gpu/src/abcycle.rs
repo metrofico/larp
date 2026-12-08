@@ -23,7 +23,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, Once};
 
-/// A switch: its variable, and whether it is on now.
+/// A switch: its variable, and whether it is on now (before the variables
+/// are read, whether it is on where its variable is not set).
 pub(crate) struct Switch {
     var: &'static str,
     what: &'static str,
@@ -32,18 +33,35 @@ pub(crate) struct Switch {
 
 /// A title buffer barrier between two reads is not passed to the host
 /// (`crate::barriers` `Read::trim`), where the entry names work before it.
+/// On unless the variable says `0`: in a run of 2026-12-07 on the RX 9060 XT
+/// under RADV that turned it on every eighth stretch of 20 s, the three
+/// pairs of stretches with draws alike had the median time between presents
+/// 1.39 ms shorter (4.3%); over the run's 82 stretches of 4,500 draws or
+/// more, -0.69 +- 0.66 ms at equal draws.
 pub(crate) const BARRIER_READS: usize = 0;
 /// Likewise where the entry names all work before it.
 pub(crate) const BARRIER_READS_ALL: usize = 1;
 /// With `LARP_CARD_TIMES`, lists take no timestamps
 /// (`crate::cardzones` `stamped`).
 pub(crate) const STAMPS_PAUSED: usize = 2;
-const SWITCHES: usize = 3;
+/// The pass over the heap's buffer views asks every watched range whether
+/// a change met it (`crate::draw`'s `Watched` finds them in order
+/// otherwise, where the changes are few).
+pub(crate) const HEAP_PASS_OLD: usize = 3;
+/// The title's `ExecuteCommandLists` returns once its lists are taken and
+/// a thread of the layer's prepares and sends them (`crate::queue`
+/// `posting`). Read at each call; a call made after a change waits for
+/// those posted before it. On unless the variable says `0`: in the same run
+/// of 2026-12-07, three pairs of stretches with draws alike had the median
+/// time between presents 1.25 ms shorter (3.6%); over the 82 stretches,
+/// -0.76 +- 0.65 ms at equal draws.
+pub(crate) const SUBMIT_ASYNC: usize = 4;
+const SWITCHES: usize = 5;
 static SWITCH: [Switch; SWITCHES] = [
     Switch {
         var: "LARP_BARRIER_SKIP_READS",
         what: "the title's buffer barriers between two reads are not passed on (those naming the work before them)",
-        on: AtomicBool::new(false),
+        on: AtomicBool::new(true),
     },
     Switch {
         var: "LARP_BARRIER_SKIP_READS_ALL",
@@ -54,6 +72,16 @@ static SWITCH: [Switch; SWITCHES] = [
         var: "LARP_CARD_TIMES_PAUSE",
         what: "with LARP_CARD_TIMES, the lists take no timestamps",
         on: AtomicBool::new(false),
+    },
+    Switch {
+        var: "LARP_HEAP_PASS_OLD",
+        what: "the pass over the heap's buffer views asks every watched range whether a change met it",
+        on: AtomicBool::new(false),
+    },
+    Switch {
+        var: "LARP_SUBMIT_ASYNC",
+        what: "the title's submissions are prepared and sent by a thread of the layer's, its call returning at once",
+        on: AtomicBool::new(true),
     },
 ];
 
@@ -90,8 +118,10 @@ fn start() {
     static START: Once = Once::new();
     START.call_once(|| {
         for switch in &SWITCH {
-            let on = asked(std::env::var(switch.var).ok().as_deref());
-            switch.on.store(on, Relaxed);
+            if let Ok(value) = std::env::var(switch.var) {
+                switch.on.store(asked(Some(&value)), Relaxed);
+            }
+            let on = switch.on.load(Relaxed);
             tracing::info!(on, "perf: {} ({})", switch.what, switch.var);
         }
     });

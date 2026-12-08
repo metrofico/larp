@@ -199,6 +199,259 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// With `LARP_SUBMIT_ASYNC` (`crate::abcycle`; off unless asked) the title's
+// `ExecuteCommandLists` takes the lists' host sides and returns, and a
+// thread of the layer's ([`make_posted`], "larp-submit") makes the call:
+// what [`submit_cut`] does, the preparing and the sending. The title's
+// calls are made in the order they were posted, by that one thread, so the
+// host queues are given what they are given today in today's order; a
+// queue's `Signal` and `Wait` made while a posted call is still to be made
+// are posted behind it. What the title learns of a submission it learns
+// from a fence or from the present, and those keep their place: a signal
+// is behind the submissions before it, and the present, a suspension, a
+// blocking wait for a fence and the freeing of a queue first wait until
+// every call posted so far is made ([`posted_made`]).
+//
+// To everything else in the layer a posted submission is a list the title
+// has recorded and not submitted yet, which is what it was until the call:
+// the title's thread is as one that made its call later. Its lists are
+// taken at the call (the title may reset them at once), as a queue that
+// holds them takes them. What the preparing reads of title memory it reads
+// when the thread gets to it, not inside the title's call: on the console
+// the card reads at execution, and what the title guards with a fence or
+// with the present before last stays guarded (the present waits for the
+// posted calls, so a frame's submissions have all begun when the title's
+// submit thread begins the next frame, which `crate::slotfree` counts on).
+
+/// The calls posted and those made, in order.
+struct Posts<T> {
+    waiting: std::collections::VecDeque<T>,
+    posted: u64,
+    made: u64,
+}
+
+impl<T> Posts<T> {
+    const fn new() -> Self {
+        Posts { waiting: std::collections::VecDeque::new(), posted: 0, made: 0 }
+    }
+
+    fn post(&mut self, call: T) {
+        self.waiting.push_back(call);
+        self.posted += 1;
+    }
+
+    /// The oldest call not taken yet; it counts as made only once
+    /// [`Posts::made`] says so.
+    fn next(&mut self) -> Option<T> {
+        self.waiting.pop_front()
+    }
+
+    fn made(&mut self) {
+        self.made += 1;
+    }
+
+    /// Calls posted and not made: those waiting and the one being made.
+    fn behind(&self) -> u64 {
+        self.posted - self.made
+    }
+
+    /// What [`Posts::reached`] is asked for every call posted so far.
+    fn ticket(&self) -> u64 {
+        self.posted
+    }
+
+    /// Whether every call posted when `ticket` was taken is made, whatever
+    /// was posted since.
+    fn reached(&self, ticket: u64) -> bool {
+        self.made >= ticket
+    }
+}
+
+/// A call of the title's on a queue (its address first) that the layer's
+/// thread makes ([`make_posted`]).
+enum Posted {
+    /// `ExecuteCommandLists`: the host sides of the lists before the first
+    /// one that waits for a memory value, with the order they run in
+    /// (`crate::list::detach`; none if the first list waits), and the
+    /// rest part by part (`crate::list::detach_parts`).
+    Lists(usize, Option<(Vec<crate::list::Detached>, Vec<usize>)>, crate::list::Parts),
+    /// `Signal` of a fence (its address) to a value.
+    Signal(usize, usize, u64),
+    /// `Wait` for a fence (its address) to reach a value.
+    Wait(usize, usize, u64),
+}
+
+// SAFETY: host lists nothing records into (D3D12 objects, free-threaded),
+// touched by the one thread that takes the call.
+unsafe impl Send for Posted {}
+
+static POSTS: std::sync::Mutex<Posts<Posted>> = std::sync::Mutex::new(Posts::new());
+/// Told when a call is posted.
+static POSTED: std::sync::Condvar = std::sync::Condvar::new();
+/// Told when a posted call is made.
+static MADE: std::sync::Condvar = std::sync::Condvar::new();
+/// [`Posts::behind`] of [`POSTS`], changed with its lock held: read without
+/// it where nothing was ever posted.
+static BEHIND: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's submissions are posted to the layer's thread, which
+/// is started at the first one: `LARP_SUBMIT_ASYNC` is on now, submissions
+/// are sent to the card without a wait (`crate::host::late`) and there is
+/// the thread.
+fn posting() -> bool {
+    if !crate::abcycle::on(crate::abcycle::SUBMIT_ASYNC) || !crate::host::late() {
+        return false;
+    }
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THREAD.get_or_init(|| match std::thread::Builder::new().name("larp-submit".into()).spawn(make_posted) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "queues: no thread to make the title's submissions; its own threads make them");
+            false
+        }
+    })
+}
+
+/// Posts `call()`: always, or with `behind` only if a call posted before
+/// it is still to be made (whether it did; if not, nothing is ahead of the
+/// caller's call and it makes it itself).
+fn post(behind: bool, call: impl FnOnce() -> Posted) -> bool {
+    if behind && BEHIND.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let mut posts = lock(&POSTS);
+    if behind && posts.behind() == 0 {
+        return false;
+    }
+    posts.post(call());
+    BEHIND.store(posts.behind(), Ordering::SeqCst);
+    drop(posts);
+    POSTED.notify_one();
+    true
+}
+
+/// Waits until every call posted so far is made. Where the title's own
+/// call cannot go behind the posted ones by being posted: the present, a
+/// suspension, a blocking wait for a fence, the freeing of a queue, and a
+/// submission the title's thread makes itself (the switch was turned off
+/// with calls still posted). Never from the thread that makes them, nor
+/// with a lock held that a submission takes.
+pub(crate) fn posted_made() {
+    if BEHIND.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut posts = lock(&POSTS);
+    let ticket = posts.ticket();
+    while !posts.reached(ticket) {
+        posts = MADE.wait(posts).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// The layer's thread that makes the title's posted calls, one at a time
+/// in the order they were posted. It never ends; the process ends it.
+fn make_posted() {
+    crate::host::frame_thread();
+    loop {
+        let call = {
+            let mut posts = lock(&POSTS);
+            loop {
+                if let Some(call) = posts.next() {
+                    break call;
+                }
+                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                posts = POSTED.wait(posts).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        match call {
+            Posted::Lists(queue, head, parts) => {
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                make_lists(queue as This, head, parts);
+            }
+            Posted::Signal(queue, fence, value) => {
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+                signal_now(queue as This, fence as This, value);
+            }
+            Posted::Wait(queue, fence, value) => {
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
+                wait_now(queue as This, fence as This, value);
+            }
+        }
+        let mut posts = lock(&POSTS);
+        posts.made();
+        BEHIND.store(posts.behind(), Ordering::SeqCst);
+        drop(posts);
+        MADE.notify_all();
+    }
+}
+
+/// The title's submission of `lists` to a queue, posted: their host sides
+/// are taken as [`submit_cut`] takes them from a queue that holds nothing,
+/// and the layer's thread does the rest ([`make_lists`]).
+fn post_lists(this: This, lists: &[This]) {
+    let first = lists
+        .iter()
+        .position(|&l| crate::list::cut_list(l))
+        .unwrap_or(lists.len());
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(this as usize, || {
+        let named: Vec<String> = lists
+            .iter()
+            .map(|&l| match crate::list::host_list(l) {
+                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                None => format!("title {l:?}"),
+            })
+            .collect();
+        format!(
+            "SUBMIT queue kind {:?} posted, lists {named:?} (the first {first} have no wait, the rest go part by part)",
+            Some(queue(this).kind)
+        )
+    });
+    let head = (first > 0).then(|| crate::list::detach(&lists[..first]));
+    // As in [`submit_cut`]; the present waits for the posted calls.
+    crate::dlssfg::submitted(lists);
+    let parts = if first < lists.len() { crate::list::detach_parts(&lists[first..]) } else { Vec::new() };
+    post(false, || Posted::Lists(this as usize, head, parts));
+}
+
+/// A posted submission is made: what [`submit_cut`] does once the lists'
+/// host sides are taken. `head` runs at once if the queue holds nothing;
+/// if it holds something `head` goes behind that as a part without waits,
+/// ahead of `parts` (there [`submit_cut`] would have taken it into one part
+/// with the lists of `parts` before their first wait: the same lists in
+/// the same order, in two host submissions for one).
+fn make_lists(this: This, head: Option<(Vec<crate::list::Detached>, Vec<usize>)>, mut parts: crate::list::Parts) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if let Some((taken, order)) = head {
+        if lock(&queue(this).held).is_empty() {
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        } else {
+            parts.insert(0, (Vec::new(), taken, order));
+        }
+    }
+    if !parts.is_empty() {
+        hold_parts(this, parts);
+    }
+    release_held(false, Releaser::Queue);
+}
+
+/// Gives the queue the parts of a submission, behind what it holds: the
+/// waits of each, then its host lists.
+fn hold_parts(this: This, parts: crate::list::Parts) {
+    {
+        let mut held = lock(&queue(this).held);
+        for (waits, taken, order) in parts {
+            held.extend(waits.into_iter().map(Held::Value));
+            held.push(Held::Run(taken, order, [0; 2]));
+        }
+    }
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+    }
+}
+
 // Queues wait for fences, and a list is cut into host lists at its waits
 // for memory values (`crate::list::cut`): a queue runs a submission part by
 // part ([`submit_cut`]), standing at each wait until the value is in
@@ -291,17 +544,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 "queues: a submission is given to its queue part by part (its lists wait for memory values)"
             );
         }
-        {
-            let mut held = lock(&queue(this).held);
-            for (waits, taken, order) in parts {
-                held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
-            }
-        }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        hold_parts(this, parts);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -533,6 +776,12 @@ pub(crate) fn held_report() -> Vec<String> {
         return vec!["queues: the list of waiting queues is locked".into()];
     };
     let mut lines = Vec::new();
+    let behind = BEHIND.load(Ordering::SeqCst);
+    if behind > 0 {
+        lines.push(format!(
+            "queues: {behind} calls of the title's are posted to the layer's submit thread and not made yet"
+        ));
+    }
     for &q in waiting.iter() {
         // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
         let queue = unsafe { &*(q as *const Queue) };
@@ -666,6 +915,8 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        // A posted call may name the queue.
+        posted_made();
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -701,6 +952,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 lists.iter().flat_map(|&l| crate::list::host_parts(l)),
             );
         }
+        if !this.is_null() && posting() {
+            post_lists(this, lists);
+            return;
+        }
+        // Behind the calls still posted (the switch was just turned off).
+        posted_made();
         if !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -790,6 +1047,16 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     let _inside = crate::framecosts::enter_always(crate::framecosts::In::Sync);
     crate::framewaits::signalled(fence as usize, value);
+    // Behind the calls posted to the layer's thread and not made yet.
+    if post(true, || Posted::Signal(this as usize, fence as usize, value)) {
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+
+/// A queue's signal of a fence, made: by the title's thread, or by the
+/// layer's for a posted one.
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -816,6 +1083,17 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     let _inside = crate::framecosts::enter_always(crate::framecosts::In::Sync);
+    // Behind the calls posted to the layer's thread and not made yet.
+    if !this.is_null() && post(true, || Posted::Wait(this as usize, fence as usize, value)) {
+        return S_OK;
+    }
+    wait_now(this, fence, value);
+    S_OK
+}
+
+/// A queue's wait for a fence, made: by the title's thread, or by the
+/// layer's for a posted one.
+fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -857,8 +1135,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             release_held(false, Releaser::Queue);
         }
     }
-    let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1037,6 +1313,10 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    //
+    // The calls posted to the layer's thread are made first: the present
+    // is behind the frame's submissions and signals.
+    posted_made();
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
@@ -1163,6 +1443,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
+    posted_made();
     crate::host::settle_for_suspend();
     S_OK
 }
@@ -1285,6 +1566,51 @@ mod tests {
         let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
         unlisted.resources = std::ptr::null();
         assert_eq!(base_plane(&[plane(SRGB, &resource), unlisted]), 0);
+    }
+
+    #[test]
+    fn posted_calls_are_taken_in_the_order_they_were_posted() {
+        let mut posts = Posts::new();
+        for call in ["lists", "signal", "more lists"] {
+            posts.post(call);
+        }
+        assert_eq!(posts.next(), Some("lists"));
+        posts.post("wait");
+        let rest: Vec<_> = std::iter::from_fn(|| posts.next()).collect();
+        assert_eq!(rest, ["signal", "more lists", "wait"]);
+    }
+
+    /// A call taken and not made yet still counts as behind: a signal
+    /// made then would pass the submission being prepared.
+    #[test]
+    fn a_call_is_behind_until_it_is_made() {
+        let mut posts = Posts::new();
+        assert_eq!(posts.behind(), 0);
+        posts.post(1);
+        assert_eq!(posts.next(), Some(1));
+        assert_eq!(posts.behind(), 1);
+        posts.made();
+        assert_eq!(posts.behind(), 0);
+    }
+
+    /// Who waits for the posted calls waits for those posted before it
+    /// asked, all of them, and for none posted after.
+    #[test]
+    fn a_wait_for_the_posted_calls_ends_with_the_last_one_posted_before_it() {
+        let mut posts = Posts::new();
+        assert!(posts.reached(posts.ticket()));
+        posts.post('a');
+        posts.post('b');
+        let ticket = posts.ticket();
+        posts.post('c');
+        posts.next();
+        assert!(!posts.reached(ticket));
+        posts.made();
+        assert!(!posts.reached(ticket));
+        posts.next();
+        posts.made();
+        assert!(posts.reached(ticket));
+        assert!(!posts.reached(posts.ticket()));
     }
 
     #[test]

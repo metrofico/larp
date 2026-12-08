@@ -2439,8 +2439,11 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
-    /// The pipelines the list binds, for reports of slow submissions.
+    /// The pipelines the list binds, for reports of slow submissions; and
+    /// the host pipelines whose name is there (`HostPipeline::id`), so that
+    /// a pipeline bound again is known without a look at the names.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines_noted: Mutex<FastSet<u64>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -5940,8 +5943,11 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] for a fence the title blocks on.
+/// [`settle_now`] for a fence the title blocks on. Its signal may be among
+/// the title's calls posted to the layer's thread (`crate::queue`), which
+/// are made first.
 pub(crate) fn settle_for_fence() {
+    crate::queue::posted_made();
     settle_now(WHY_FENCE);
 }
 
@@ -6784,6 +6790,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                pipelines_noted: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -10770,6 +10777,7 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines_noted.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
@@ -11239,6 +11247,17 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Notes a host pipeline the list binds, by its name: at the list's
+    /// first bind of it, as the names are a set. The look by name compares
+    /// strings that begin alike, and was done at every change of pipeline
+    /// (about 1% of the samples of the threads that record compute lists,
+    /// 3,400 dispatches a frame; not measured again since).
+    pub(crate) fn used_host_pipeline(&self, p: &crate::pipeline::host::HostPipeline) {
+        if self.pipelines_noted.lock().unwrap_or_else(|e| e.into_inner()).insert(p.id) {
+            self.used_pipeline(&p.name);
+        }
     }
 
     /// Notes a pipeline the list binds.

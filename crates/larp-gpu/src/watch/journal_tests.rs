@@ -145,6 +145,11 @@ fn a_view_is_guarded_and_a_write_to_it_is_taken_said_and_counted() {
     assert!(crate::host::read_into(base as *const u8, &mut through_kernel));
     assert_eq!(through_kernel, expected);
 
+    // Under Wine a block written this soon after it was guarded rests
+    // unguarded for a while ([`hot`]): the asking after that rest guards it.
+    if let Some(rest) = hot() {
+        std::thread::sleep(rest + std::time::Duration::from_millis(5));
+    }
     // The next asking says that block alone, and guards it again.
     let (g3, said) = writes(base, base + len).expect("a view is guarded");
     assert_eq!(found_by(&said, g3, first), [2]);
